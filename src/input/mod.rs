@@ -22,10 +22,11 @@ pub trait InputEngine: Send + Sync {
     /// Paste text from clipboard by simulating Ctrl+V.
     fn paste_from_clipboard(&self) -> Result<(), InputError>;
 
-    /// Wait (up to `timeout_ms`) until modifier/trigger keys have been
-    /// physically released before simulating input.
-    fn wait_for_key_release(&self, timeout_ms: u64) {
+    /// Wait (up to `timeout_ms`) until modifier keys have been physically
+    /// released before simulating input. Returns true when they are released.
+    fn wait_for_key_release(&self, timeout_ms: u64) -> bool {
         let _ = timeout_ms;
+        true
     }
 }
 
@@ -55,9 +56,10 @@ impl EnigoEngine {
 
 #[cfg(not(target_os = "linux"))]
 impl InputEngine for EnigoEngine {
-    fn wait_for_key_release(&self, timeout_ms: u64) {
+    fn wait_for_key_release(&self, timeout_ms: u64) -> bool {
         // Preserve the historical fixed delay on non-Linux platforms.
         std::thread::sleep(std::time::Duration::from_millis(timeout_ms.min(300)));
+        true
     }
 
     fn get_mouse_position(&self) -> Result<(i32, i32), InputError> {

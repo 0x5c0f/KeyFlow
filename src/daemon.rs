@@ -181,11 +181,17 @@ fn handle_trigger(
     // 2. Wait until the hotkey and modifier keys are actually released before
     //    proceeding, so that the simulated input is not combined with still
     //    held Ctrl/Shift/Alt keys.
-    log::debug!("[{binding_name}] Step 2: Waiting for keys to release...");
+    log::debug!("[{binding_name}] Step 2: Waiting for modifier keys to release...");
     let wait_start = Instant::now();
-    input.wait_for_key_release(KEY_RELEASE_TIMEOUT_MS);
+    if !input.wait_for_key_release(KEY_RELEASE_TIMEOUT_MS) {
+        log::warn!(
+            "[{binding_name}] Modifier keys still held after {} ms, aborting input",
+            wait_start.elapsed().as_millis()
+        );
+        return;
+    }
     log::debug!(
-        "[{binding_name}] Keys released after {} ms",
+        "[{binding_name}] Modifiers released after {} ms",
         wait_start.elapsed().as_millis()
     );
 
@@ -234,9 +240,14 @@ fn handle_trigger(
         }
         InputMode::Paste => {
             log::debug!("[{binding_name}] Pasting via clipboard + Ctrl+V...");
-            // Save the previous clipboard content so we can restore it later
-            // (and so a failed paste is visible).
-            let previous = clipboard.get_text();
+            // Save the previous clipboard content only when it may need to be
+            // restored later; reading it unconditionally adds latency when
+            // another clipboard manager owns the selection.
+            let previous = if clear_secs > 0 {
+                clipboard.get_text()
+            } else {
+                None
+            };
             let result = match clipboard.set_text(&password) {
                 Ok(generation) => {
                     clipboard_generation = Some(generation);
@@ -247,7 +258,7 @@ fn handle_trigger(
                 }
                 Err(e) => Err(InputError::KeystrokeFailed(e)),
             };
-            if result.is_ok() {
+            if result.is_ok() && clear_secs > 0 {
                 clipboard_restore = Some(previous.unwrap_or_default());
             }
             result

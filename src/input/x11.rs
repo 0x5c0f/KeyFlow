@@ -89,6 +89,37 @@ impl X11InputEngine {
     }
 }
 
+/// Keycodes of modifier keys that could alter simulated input (Shift, Control,
+/// Alt/Mod1, Super/Mod4, AltGr/Mod5).
+fn modifier_keycodes(state: &mut X11State) -> Result<Vec<u8>, InputError> {
+    let modmap = state
+        .conn
+        .get_modifier_mapping()
+        .map_err(|e| InputError::KeystrokeFailed(e.to_string()))?
+        .reply()
+        .map_err(|e| InputError::KeystrokeFailed(e.to_string()))?;
+    let per_modifier = usize::from(modmap.keycodes_per_modifier());
+    let mut keycodes = Vec::new();
+    if per_modifier == 0 {
+        return Ok(keycodes);
+    }
+    for row in [0usize, 2, 3, 6, 7] {
+        let start = row * per_modifier;
+        if let Some(row_keycodes) = modmap.keycodes.get(start..start + per_modifier) {
+            keycodes.extend(row_keycodes.iter().copied().filter(|&kc| kc != 0));
+        }
+    }
+    Ok(keycodes)
+}
+
+fn is_key_down(keys: &[u8; 32], keycode: u8) -> bool {
+    let byte_index = usize::from(keycode / 8);
+    let bit_index = keycode % 8;
+    keys.get(byte_index)
+        .map(|byte| (byte & (1 << bit_index)) != 0)
+        .unwrap_or(false)
+}
+
 impl Default for X11InputEngine {
     fn default() -> Self {
         Self::new()
@@ -151,8 +182,13 @@ impl InputEngine for X11InputEngine {
         })
     }
 
-    fn wait_for_key_release(&self, timeout_ms: u64) {
+    fn wait_for_key_release(&self, timeout_ms: u64) -> bool {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let modifier_keycodes =
+            match self.with_state(InputError::KeystrokeFailed, modifier_keycodes) {
+                Ok(keycodes) => keycodes,
+                Err(_) => return true,
+            };
         loop {
             let released = self
                 .with_state(InputError::KeystrokeFailed, |state| {
@@ -162,11 +198,16 @@ impl InputEngine for X11InputEngine {
                         .map_err(|e| InputError::KeystrokeFailed(e.to_string()))?
                         .reply()
                         .map_err(|e| InputError::KeystrokeFailed(e.to_string()))?;
-                    Ok(reply.keys.iter().all(|&byte| byte == 0))
+                    Ok(modifier_keycodes
+                        .iter()
+                        .all(|&keycode| !is_key_down(&reply.keys, keycode)))
                 })
-                .unwrap_or(false);
-            if released || Instant::now() >= deadline {
-                return;
+                .unwrap_or(true);
+            if released {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
             }
             std::thread::sleep(Duration::from_millis(KEY_RELEASE_POLL_MS));
         }
@@ -365,6 +406,48 @@ fn send_key(state: &X11State, keycode: u8, press: bool, delay_ms: u32) -> Result
         .map(|_| ())
 }
 
+/// A single character to type: its keysym and, if already present in the
+/// current layout, the keycode plus raw shift requirement.
+#[derive(Clone, Copy)]
+struct PlannedChar {
+    keysym: u32,
+    mapping: Option<(u8, bool)>,
+}
+
+/// Split the planned characters into contiguous batches, each using at most
+/// `capacity` distinct unmapped keysyms. Mapped characters do not consume
+/// capacity.
+fn partition_batches(plan: &[PlannedChar], capacity: usize) -> Vec<(usize, usize)> {
+    let mut batches = Vec::new();
+    let mut start = 0usize;
+    while start < plan.len() {
+        let mut used: Vec<u32> = Vec::new();
+        let mut end = start;
+        while end < plan.len() {
+            match plan[end].mapping {
+                Some(_) => end += 1,
+                None => {
+                    let keysym = plan[end].keysym;
+                    if used.contains(&keysym) {
+                        end += 1;
+                    } else if used.len() < capacity {
+                        used.push(keysym);
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        if end == start {
+            break;
+        }
+        batches.push((start, end));
+        start = end;
+    }
+    batches
+}
+
 /// Inject `text` by simulating key presses. When `hold_ctrl` is true, the
 /// Control key is held around the injected text (used for Ctrl+V paste).
 fn inject_text(state: &mut X11State, text: &str, hold_ctrl: bool) -> Result<(), InputError> {
@@ -373,48 +456,42 @@ fn inject_text(state: &mut X11State, text: &str, hold_ctrl: bool) -> Result<(), 
     }
 
     let keymap = Keymap::query(state)?;
+    let spare_keycodes = keymap.unused_keycodes();
+    let per_keycode = u8::try_from(keymap.keysyms_per_keycode)
+        .map_err(|_| InputError::KeystrokeFailed("Unsupported keysyms_per_keycode".to_string()))?;
 
-    // Resolve every character first so we know which (if any) need a
-    // temporary keyboard mapping.
-    let mut plan: Vec<(u32, Option<(u8, bool)>)> = Vec::with_capacity(text.chars().count());
-    let mut unmapped: Vec<u32> = Vec::new();
+    let mut plan: Vec<PlannedChar> = Vec::with_capacity(text.chars().count());
     for c in text.chars() {
         let keysym = keysym_for_char(c);
         if keysym == 0 {
             continue;
         }
         let mapping = keymap.resolve(keysym);
-        if mapping.is_none() && !unmapped.contains(&keysym) {
-            unmapped.push(keysym);
-        }
-        plan.push((keysym, mapping));
+        plan.push(PlannedChar { keysym, mapping });
+    }
+    if plan.is_empty() {
+        return Ok(());
     }
 
-    // Map unmapped keysyms onto spare keycodes. The mapping is kept in place
-    // until after all key events have been processed (see restore below).
-    let mut remapped: Vec<u8> = Vec::new();
-    let mut remap_table: Vec<(u32, u8)> = Vec::new();
-    if !unmapped.is_empty() {
-        let spare = keymap.unused_keycodes();
-        if spare.len() < unmapped.len() {
-            return Err(InputError::KeystrokeFailed(format!(
-                "Cannot type {} character(s): only {} unused keycode(s) available",
-                unmapped.len(),
-                spare.len()
-            )));
-        }
-        let per = u8::try_from(keymap.keysyms_per_keycode).map_err(|_| {
-            InputError::KeystrokeFailed("Unsupported keysyms_per_keycode".to_string())
-        })?;
-        for (&keysym, &keycode) in unmapped.iter().zip(spare.iter()) {
-            let syms = vec![keysym; keymap.keysyms_per_keycode];
-            state
-                .conn
-                .change_keyboard_mapping(1, keycode, per, &syms)
-                .map_err(|e| InputError::KeystrokeFailed(e.to_string()))?;
-            remapped.push(keycode);
-            remap_table.push((keysym, keycode));
-        }
+    let needs_remap = plan.iter().any(|p| p.mapping.is_none());
+    if needs_remap && spare_keycodes.is_empty() {
+        return Err(InputError::KeystrokeFailed(
+            "No unused keycode available to type characters not present in the current keyboard layout"
+                .to_string(),
+        ));
+    }
+
+    // Split the text into contiguous batches, each using at most
+    // `spare_keycodes.len()` distinct unmapped keysyms, so arbitrary text
+    // (e.g. long CJK clipboard content) can be typed by reusing the spare
+    // keycodes batch by batch.
+    let batches = partition_batches(&plan, spare_keycodes.len());
+    let covered = batches.last().map(|&(_, end)| end).unwrap_or(0);
+    if covered != plan.len() {
+        return Err(InputError::KeystrokeFailed(
+            "No unused keycode available to type characters not present in the current keyboard layout"
+                .to_string(),
+        ));
     }
 
     let ctrl_keycode = if hold_ctrl {
@@ -428,81 +505,105 @@ fn inject_text(state: &mut X11State, text: &str, hold_ctrl: bool) -> Result<(), 
         send_key(state, ctrl, true, KEY_DELAY_MS)?;
     }
 
-    for &(keysym, mapping) in &plan {
-        let (keycode, raw_shift) = match mapping {
-            Some(mapping) => mapping,
-            None => {
-                let keycode = remap_table
-                    .iter()
-                    .find(|(ks, _)| *ks == keysym)
-                    .map(|(_, keycode)| *keycode)
-                    .ok_or_else(|| {
-                        InputError::KeystrokeFailed(format!(
-                            "No keycode mapped for keysym 0x{keysym:X}"
-                        ))
-                    })?;
-                (keycode, false)
+    let send_result = (|| -> Result<(), InputError> {
+        for &(batch_start, batch_end) in &batches {
+            // Assign spare keycodes to distinct unmapped keysyms in this batch.
+            let mut remap_table: Vec<(u32, u8)> = Vec::new();
+            for item in &plan[batch_start..batch_end] {
+                if item.mapping.is_none() && !remap_table.iter().any(|(ks, _)| *ks == item.keysym) {
+                    let keycode = spare_keycodes[remap_table.len()];
+                    remap_table.push((item.keysym, keycode));
+                }
             }
-        };
 
-        // Caps Lock toggles the case of alphabetic keys. Cancel it by
-        // pressing Shift when needed (and vice versa). Shortcuts (Ctrl+V)
-        // must not get an extra Shift, so skip this adjustment when holding
-        // Control for a clipboard paste.
-        let shift = if !hold_ctrl
-            && mapping.is_some()
-            && keymap.caps_lock
-            && keymap.is_alpha_keycode(keycode)
-        {
-            !raw_shift
-        } else {
-            raw_shift
-        };
+            // Install the temporary mappings for this batch.
+            for &(keysym, keycode) in &remap_table {
+                let syms = vec![keysym; keymap.keysyms_per_keycode];
+                state
+                    .conn
+                    .change_keyboard_mapping(1, keycode, per_keycode, &syms)
+                    .map_err(|e| InputError::KeystrokeFailed(e.to_string()))?;
+            }
 
-        if shift {
-            let shift_keycode = keymap.shift_keycode.ok_or_else(|| {
-                InputError::KeystrokeFailed("No Shift keycode found in modifier map".to_string())
-            })?;
-            send_key(state, shift_keycode, true, KEY_DELAY_MS)?;
-            send_key(state, keycode, true, KEY_DELAY_MS)?;
-            send_key(state, keycode, false, KEY_DELAY_MS)?;
-            send_key(state, shift_keycode, false, KEY_DELAY_MS)?;
-        } else {
-            send_key(state, keycode, true, KEY_DELAY_MS)?;
-            send_key(state, keycode, false, KEY_DELAY_MS)?;
-        }
-    }
+            // Send key events for this batch in order.
+            for item in &plan[batch_start..batch_end] {
+                let (keycode, raw_shift) = match item.mapping {
+                    Some(mapping) => mapping,
+                    None => {
+                        let keycode = remap_table
+                            .iter()
+                            .find(|(ks, _)| *ks == item.keysym)
+                            .map(|(_, keycode)| *keycode)
+                            .ok_or_else(|| {
+                                InputError::KeystrokeFailed(format!(
+                                    "No keycode mapped for keysym 0x{:X}",
+                                    item.keysym
+                                ))
+                            })?;
+                        (keycode, false)
+                    }
+                };
 
-    if let Some(ctrl) = ctrl_keycode {
-        send_key(state, ctrl, false, KEY_DELAY_MS)?;
-    }
+                // Caps Lock toggles the case of alphabetic keys. Cancel it by
+                // pressing Shift when needed (and vice versa). Shortcuts
+                // (Ctrl+V) must not get an extra Shift, so skip this
+                // adjustment while holding Control for a clipboard paste.
+                let shift = if !hold_ctrl
+                    && item.mapping.is_some()
+                    && keymap.caps_lock
+                    && keymap.is_alpha_keycode(keycode)
+                {
+                    !raw_shift
+                } else {
+                    raw_shift
+                };
 
-    state
-        .conn
-        .sync()
-        .map_err(|e| InputError::KeystrokeFailed(e.to_string()))?;
+                if shift {
+                    let shift_keycode = keymap.shift_keycode.ok_or_else(|| {
+                        InputError::KeystrokeFailed(
+                            "No Shift keycode found in modifier map".to_string(),
+                        )
+                    })?;
+                    send_key(state, shift_keycode, true, KEY_DELAY_MS)?;
+                    send_key(state, keycode, true, KEY_DELAY_MS)?;
+                    send_key(state, keycode, false, KEY_DELAY_MS)?;
+                    send_key(state, shift_keycode, false, KEY_DELAY_MS)?;
+                } else {
+                    send_key(state, keycode, true, KEY_DELAY_MS)?;
+                    send_key(state, keycode, false, KEY_DELAY_MS)?;
+                }
+            }
 
-    if !remapped.is_empty() {
-        // Give clients time to process MappingNotify and translate the key
-        // events before restoring the original (empty) mapping.
-        std::thread::sleep(Duration::from_millis(REMAP_SETTLE_MS));
-        let per = u8::try_from(keymap.keysyms_per_keycode).map_err(|_| {
-            InputError::KeystrokeFailed("Unsupported keysyms_per_keycode".to_string())
-        })?;
-        let empty = vec![0u32; keymap.keysyms_per_keycode];
-        for keycode in &remapped {
             state
                 .conn
-                .change_keyboard_mapping(1, *keycode, per, &empty)
+                .sync()
                 .map_err(|e| InputError::KeystrokeFailed(e.to_string()))?;
-        }
-        state
-            .conn
-            .sync()
-            .map_err(|e| InputError::KeystrokeFailed(e.to_string()))?;
-    }
 
-    Ok(())
+            if !remap_table.is_empty() {
+                // Give clients time to process MappingNotify and translate the
+                // key events before reusing/restoring the spare keycodes.
+                std::thread::sleep(Duration::from_millis(REMAP_SETTLE_MS));
+                let empty = vec![0u32; keymap.keysyms_per_keycode];
+                for &(_, keycode) in &remap_table {
+                    state
+                        .conn
+                        .change_keyboard_mapping(1, keycode, per_keycode, &empty)
+                        .map_err(|e| InputError::KeystrokeFailed(e.to_string()))?;
+                }
+                state
+                    .conn
+                    .sync()
+                    .map_err(|e| InputError::KeystrokeFailed(e.to_string()))?;
+            }
+        }
+        Ok(())
+    })();
+
+    if let Some(ctrl) = ctrl_keycode {
+        let _ = send_key(state, ctrl, false, KEY_DELAY_MS);
+    }
+    let _ = state.conn.sync();
+    send_result
 }
 
 #[cfg(test)]
@@ -593,5 +694,52 @@ mod tests {
         assert!(is_alpha_keysym(0xE9));
         assert!(!is_alpha_keysym(0x31));
         assert!(!is_alpha_keysym(0x21));
+    }
+
+    fn planned(keysym: u32, mapped: bool) -> PlannedChar {
+        PlannedChar {
+            keysym,
+            mapping: if mapped { Some((10, false)) } else { None },
+        }
+    }
+
+    #[test]
+    fn partitions_batches_by_unique_unmapped_capacity() {
+        let plan = vec![
+            planned(0x100, false),
+            planned(0x61, true),
+            planned(0x101, false),
+            planned(0x102, false),
+            planned(0x100, false),
+            planned(0x62, true),
+            planned(0x103, false),
+        ];
+        let batches = partition_batches(&plan, 2);
+        assert_eq!(batches, vec![(0, 3), (3, 6), (6, 7)]);
+
+        // Reassembling the batches preserves the original character order.
+        let mut indices: Vec<usize> = Vec::new();
+        for (start, end) in batches {
+            indices.extend(start..end);
+        }
+        assert_eq!(indices, (0..plan.len()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn mapped_characters_do_not_consume_batch_capacity() {
+        let plan = vec![
+            planned(0x61, true),
+            planned(0x62, true),
+            planned(0x63, true),
+        ];
+        assert_eq!(partition_batches(&plan, 0), vec![(0, 3)]);
+    }
+
+    #[test]
+    fn detects_pressed_keycodes() {
+        let mut keys = [0u8; 32];
+        keys[37 / 8] |= 1 << (37 % 8);
+        assert!(is_key_down(&keys, 37));
+        assert!(!is_key_down(&keys, 38));
     }
 }
