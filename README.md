@@ -27,9 +27,11 @@
 | Linux (X11) | ✅ 支持 | 无（纯 Rust X11 后端） |
 | Linux (Wayland) | ❌ 待支持 | — |
 | macOS | ❌ 待支持 | — |
-| Windows | ❌ 待支持 | — |
+| Windows | ✅ 支持（10/11） | 无（Win32 SendInput；用户会话后台进程） |
 
 > **注意：** Linux X11 版本的全局热键与键盘/鼠标注入均使用纯 Rust 的 `x11rb`（XTEST）实现，无需安装额外系统依赖。输入时会按当前键盘布局解析按键（Shift / CapsLock / 多布局），大写字母和符号不会再触发全局键盘映射修改。
+>
+> **Windows 注意：** Windows 版本使用 `RegisterHotKey` 注册全局热键、`SendInput` 注入键盘/鼠标，以当前用户会话内的后台进程运行（不是 Windows 服务）。若要输入到管理员权限窗口，需要以管理员身份运行 KeyFlow（UIPI 限制）。
 
 ## 安装
 
@@ -73,6 +75,41 @@ systemctl --user status keyflow
 # 查看日志
 journalctl --user -u keyflow -f
 ```
+
+### Windows
+
+从 Release 下载 `keyflow-*-windows-x86_64.zip`，解压后包含：
+
+- `keyflow.exe`：命令行工具
+- `keyflow-agent.exe`：内部后台进程（由 `keyflow.exe` 管理；直接双击会提示并退出）
+- `stop` 通过 `%LOCALAPPDATA%\keyflow\stop.request` 通知 Agent 正常退出，超时后按 PID 兜底终止；`autostart uninstall` 会同时停止运行中的 Agent
+- `keyflow.toml.example`、`README.md`、`INSTALL-WINDOWS.md`
+
+配置文件路径：`%APPDATA%\keyflow\keyflow.toml`（可用全局 `--config <PATH>` 指定其他路径）
+
+```powershell
+# 前台运行（调试/首次验证，PowerShell 或 CMD）
+.\keyflow.exe run
+
+# 另一个终端里用 Ctrl+C 停止；或者停止后台 Agent：
+.\keyflow.exe stop
+
+# 后台/开机自启（写入 HKCU Run，登录后自动启动 keyflow-agent.exe，无需管理员）
+.\keyflow.exe autostart install   # 写入 HKCU Run 并立即尝试启动 agent
+.\keyflow.exe autostart status
+.\keyflow.exe autostart uninstall   # 移除自启动并停止运行中的 agent
+```
+
+日志路径：`%LOCALAPPDATA%\keyflow\keyflow.log`
+
+Windows 说明：
+
+- 不使用 Windows 服务（Session 0 无法向用户桌面注入输入），采用当前用户登录会话内的后台进程；
+- 目标窗口若以管理员权限运行，普通权限的 KeyFlow 无法输入（UIPI 静默丢弃），请以管理员身份运行 `keyflow.exe` / `keyflow-agent.exe`；UAC 安全桌面弹窗无法自动化；
+- `type` 模式默认使用 Unicode `SendInput`（`KEYEVENTF_UNICODE`），支持中文/emoji；如遇 RDP/VNC/旧控制台等只接受扫描码的程序，可在 `[settings]` 设置 `type_strategy = "scancode"`；
+- 高 DPI/多屏自动启用 Per-Monitor-V2 感知；
+- 写入剪贴板的密码会附加 Windows 剪贴板历史/云同步排除格式；
+- `paste` 模式在 Windows 上发送 `Ctrl+V`。
 
 ### 开发模式
 
@@ -148,11 +185,13 @@ keyflow bind list
 ### 4. 启动 daemon
 
 ```bash
-# 前台运行（调试用）
+# 前台运行（调试用/查看日志）
 keyflow run
 
-# 后台运行
-keyflow run --daemon
+# 后台运行：Linux 推荐使用 systemd 用户服务
+systemctl --user start keyflow
+
+# Windows 后台/开机自启：keyflow.exe autostart install（见 Windows 小节）
 ```
 
 ### 5. 使用
@@ -266,11 +305,19 @@ clipboard_clear_after_secs = 0
 
 ## CLI 命令
 
+全局参数 `--config <PATH>` 可为任意命令指定配置文件（默认使用平台配置路径）：
+
+```bash
+keyflow --config /path/to/keyflow.toml run
+keyflow run --config /path/to/keyflow.toml
+keyflow --config /path/to/keyflow.toml bind list
+```
+
 ```
 keyflow
-├── run              # 启动 daemon（监听热键）
-├── stop             # 停止 daemon
-├── status           # 查看 daemon 和 Bitwarden 状态
+├── run              # 前台启动 daemon（监听热键）
+├── stop             # 停止 daemon（Windows: 停止后台 Agent）
+├── status           # 查看 daemon/Agent 和 Bitwarden 状态
 ├── bind
 │   ├── add          # 添加热键绑定
 │   ├── remove       # 删除热键绑定
@@ -279,12 +326,13 @@ keyflow
 │   ├── show         # 显示当前配置
 │   └── path         # 显示配置文件路径
 ├── unlock           # 解锁 Bitwarden
-└── encrypt          # 加密文本（用于 static 绑定）
+├── encrypt          # 加密文本（用于 static 绑定）
+└── autostart        # Windows 专用：install / uninstall / status（支持 --config）
 ```
 
 ## 配置文件
 
-配置文件路径：`~/.config/keyflow/keyflow.toml`
+配置文件路径：Linux `~/.config/keyflow/keyflow.toml`，Windows `%APPDATA%\keyflow\keyflow.toml`；也可用全局 `--config <PATH>` 指定任意路径。
 
 完整配置示例见 [`keyflow.toml.example`](keyflow.toml.example)。
 
@@ -292,6 +340,9 @@ keyflow
 [settings]
 clipboard_clear_after_secs = 5
 # encryption_key = "your-secret-key"  # 用于加密 static 绑定的内容
+# focus_delay_ms = 120               # 点击目标后等待焦点稳定（默认 Linux 60 / Windows 120）
+# type_delay_ms = 2                  # 字符/按键间隔（默认 Linux 1 / Windows 2）
+# type_strategy = "unicode"          # Windows type 模式：unicode（默认）或 scancode（RDP/VNC/旧程序）
 
 [[bindings]]
 name = "VNC 密码"
@@ -342,7 +393,9 @@ src/
 ├── main.rs         # CLI 入口
 ├── error.rs        # 统一错误类型
 ├── crypto.rs       # 加密/解密（AES-256-GCM + Argon2id）
-├── clipboard_holder.rs # 剪贴板持有者（X11 selection 保活与恢复）
+├── clipboard_holder.rs # 剪贴板持有者（X11 selection 保活/恢复；Windows 剪贴板历史排除）
+├── autostart.rs    # per-user 自启动（Windows HKCU Run）
+├── windows_ipc.rs  # Windows 单实例与停止事件（仅 Windows 编译）
 ├── config/         # 配置管理（TOML 解析）
 │   ├── mod.rs      # Config、Settings
 │   └── binding.rs  # Binding、InputMode
@@ -355,13 +408,17 @@ src/
 ├── input/          # 输入模拟
 │   ├── mod.rs      # InputEngine trait + 平台选择
 │   ├── x11.rs      # Linux X11 后端（x11rb XTEST，按键盘布局解析/Shift/CapsLock）
-│   ├── keyboard.rs # 非 Linux 键盘输入（基于 enigo）
-│   └── mouse.rs    # 非 Linux 鼠标操作
+│   ├── win.rs      # Windows 后端（SendInput Unicode/扫描码/Ctrl+V，DPI 感知）
+│   ├── keyboard.rs # 非 Linux/Windows 键盘输入（基于 enigo）
+│   └── mouse.rs    # 非 Linux/Windows 鼠标操作
 ├── hotkey/         # 全局热键管理
 │   ├── mod.rs      # HotkeyManager trait
-│   ├── keys.rs     # 快捷键字符串解析
-│   └── linux.rs    # X11 实现
+│   ├── keys.rs     # 平台无关快捷键解析（Key/修饰键 flags）
+│   ├── linux.rs    # X11 实现
+│   └── windows.rs  # Windows RegisterHotKey 实现
 ├── daemon.rs       # 后台守护进程
+├── bin/
+│   └── keyflow-agent.rs # Windows 无控制台后台进程（--features windows-agent）
 └── cli/            # CLI 命令定义
 ```
 

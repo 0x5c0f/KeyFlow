@@ -27,9 +27,11 @@ A non-paste password input assistant — bypass paste-disabled password fields b
 | Linux (X11) | ✅ Supported | None (pure Rust X11 backend) |
 | Linux (Wayland) | ❌ Planned | — |
 | macOS | ❌ Planned | — |
-| Windows | ❌ Planned | — |
+| Windows | ✅ Supported (10/11) | None (Win32 SendInput; per-user background agent) |
 
 > **Note:** The Linux X11 version implements both global hotkeys and keyboard/mouse injection with pure Rust `x11rb` (XTEST), with no additional system dependencies. Input is resolved against the current keyboard layout (Shift / CapsLock / multiple layouts), so uppercase letters and symbols no longer modify the global keyboard map.
+>
+> **Windows note:** The Windows build uses `RegisterHotKey` for global hotkeys and `SendInput` for keyboard/mouse injection, running as a per-user background process (not a Windows Service). To type into elevated (administrator) windows, run KeyFlow elevated as well (UIPI restriction).
 
 ## Installation
 
@@ -73,6 +75,41 @@ systemctl --user status keyflow
 # View logs
 journalctl --user -u keyflow -f
 ```
+
+### Windows
+
+Download `keyflow-*-windows-x86_64.zip` from a release and extract:
+
+- `keyflow.exe` — CLI tool
+- `keyflow-agent.exe` — internal background agent managed by `keyflow.exe` (double-clicking it shows a notice and exits)
+- `stop` writes `%LOCALAPPDATA%\keyflow\stop.request` for a graceful exit and falls back to terminating by PID; `autostart uninstall` also stops a running agent
+- `keyflow.toml.example`, `README.md`, `INSTALL-WINDOWS.md`
+
+Config path: `%APPDATA%\keyflow\keyflow.toml` (any path can be selected with the global `--config <PATH>` option)
+
+```powershell
+# Run in the foreground (debug/first test)
+.\keyflow.exe run
+
+# Stop from another terminal (or Ctrl+C in the foreground window)
+.\keyflow.exe stop
+
+# Per-user autostart via HKCU Run (no administrator required)
+.\keyflow.exe autostart install   # register HKCU Run and start the agent immediately
+.\keyflow.exe autostart status
+.\keyflow.exe autostart uninstall   # remove autostart and stop a running agent
+```
+
+Log file: `%LOCALAPPDATA%\keyflow\keyflow.log`
+
+Windows notes:
+
+- No Windows Service is used (Session 0 isolation prevents services from injecting input into the user desktop); a per-user interactive-session process is used instead.
+- Typing into elevated windows requires running KeyFlow elevated (UIPI silently drops otherwise); UAC secure desktop prompts cannot be automated.
+- `type` mode defaults to Unicode `SendInput` (`KEYEVENTF_UNICODE`), supporting CJK/emoji. For RDP/VNC/legacy consoles that ignore Unicode injection, set `type_strategy = "scancode"` in `[settings]`.
+- Per-Monitor-V2 DPI awareness is enabled automatically for high-DPI/multi-monitor setups.
+- Passwords written to the clipboard are marked to be excluded from Windows clipboard history/cloud sync.
+- `paste` mode sends `Ctrl+V` on Windows.
 
 ### Development Mode
 
@@ -148,11 +185,13 @@ keyflow bind list
 ### 4. Start Daemon
 
 ```bash
-# Foreground (for debugging)
+# Foreground (debugging / log output)
 keyflow run
 
-# Background
-keyflow run --daemon
+# Background: on Linux prefer the systemd user service
+systemctl --user start keyflow
+
+# Windows background/autostart: keyflow.exe autostart install (see the Windows section)
 ```
 
 ### 5. Usage
@@ -266,11 +305,19 @@ clipboard_clear_after_secs = 0
 
 ## CLI Commands
 
+The global `--config <PATH>` option works with any command (defaults to the platform config path):
+
+```bash
+keyflow --config /path/to/keyflow.toml run
+keyflow run --config /path/to/keyflow.toml
+keyflow --config /path/to/keyflow.toml bind list
+```
+
 ```
 keyflow
-├── run              # Start daemon (listen for hotkeys)
-├── stop             # Stop daemon
-├── status           # Show daemon and Bitwarden status
+├── run              # Start daemon in foreground (listen for hotkeys)
+├── stop             # Stop daemon (Windows: stop background agent)
+├── status           # Show daemon/agent and Bitwarden status
 ├── bind
 │   ├── add          # Add hotkey binding
 │   ├── remove       # Remove binding
@@ -279,12 +326,13 @@ keyflow
 │   ├── show         # Show current configuration
 │   └── path         # Show config file path
 ├── unlock           # Unlock Bitwarden vault
-└── encrypt          # Encrypt text (for static bindings)
+├── encrypt          # Encrypt text (for static bindings)
+└── autostart        # Windows only: install / uninstall / status (supports --config)
 ```
 
 ## Configuration File
 
-Config path: `~/.config/keyflow/keyflow.toml`
+Config path: Linux `~/.config/keyflow/keyflow.toml`, Windows `%APPDATA%\keyflow\keyflow.toml`; any path can be selected with the global `--config <PATH>` option.
 
 Full configuration example: [`keyflow.toml.example`](keyflow.toml.example)
 
@@ -342,7 +390,9 @@ src/
 ├── main.rs         # CLI entry
 ├── error.rs        # Unified error types
 ├── crypto.rs       # Encryption/decryption (AES-256-GCM + Argon2id)
-├── clipboard_holder.rs # Clipboard holder (keeps X11 selection alive / restores it)
+├── clipboard_holder.rs # Clipboard holder (X11 selection lifetime; Windows clipboard history exclusion)
+├── autostart.rs    # Per-user autostart (Windows HKCU Run)
+├── windows_ipc.rs  # Windows single instance and stop event (Windows only)
 ├── config/         # Configuration management (TOML parsing)
 │   ├── mod.rs      # Config, Settings
 │   └── binding.rs  # Binding, InputMode
@@ -355,13 +405,17 @@ src/
 ├── input/          # Input simulation
 │   ├── mod.rs      # InputEngine trait + platform selection
 │   ├── x11.rs      # Linux X11 backend (x11rb XTEST, layout/Shift/CapsLock aware)
-│   ├── keyboard.rs # Keyboard input on non-Linux (based on enigo)
-│   └── mouse.rs    # Mouse operations on non-Linux
+│   ├── win.rs      # Windows backend (SendInput Unicode/scancode/Ctrl+V, DPI aware)
+│   ├── keyboard.rs # Keyboard input on non-Linux/Windows (based on enigo)
+│   └── mouse.rs    # Mouse operations on non-Linux/Windows
 ├── hotkey/         # Global hotkey management
 │   ├── mod.rs      # HotkeyManager trait
-│   ├── keys.rs     # Hotkey string parser
-│   └── linux.rs    # X11 implementation
+│   ├── keys.rs     # Platform-agnostic hotkey parser (Key/modifier flags)
+│   ├── linux.rs    # X11 implementation
+│   └── windows.rs  # Windows RegisterHotKey implementation
 ├── daemon.rs       # Background daemon
+├── bin/
+│   └── keyflow-agent.rs # Windows console-less background agent (--features windows-agent)
 └── cli/            # CLI command definitions
 ```
 

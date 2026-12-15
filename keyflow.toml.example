@@ -1,5 +1,6 @@
 # keyflow.toml — KeyFlow 配置示例
-# 完整路径：~/.config/keyflow/keyflow.toml
+# Linux 路径：~/.config/keyflow/keyflow.toml
+# Windows 路径：%APPDATA%\keyflow\keyflow.toml
 
 # ==================== 全局设置 ====================
 
@@ -18,6 +19,19 @@ clipboard_clear_after_secs = 5
 # 用于加密 static 类型的 content 字段。通过 `keyflow encrypt` 命令加密内容。
 # 设置后 daemon 启动时自动使用，无需额外配置。
 # encryption_key = "your-secret-key"
+
+# 点击目标输入框后等待焦点稳定的时间（毫秒，可选）。
+# 不配置时使用平台默认值：Linux 60，Windows 120。
+# focus_delay_ms = 120
+
+# 模拟按键/字符之间的延迟（毫秒，可选）。
+# 不配置时使用平台默认值：Linux 1，Windows 2。
+# type_delay_ms = 2
+
+# Windows 下 type 模式的按键注入策略（可选）：
+#   unicode  — 默认，使用 SendInput KEYEVENTF_UNICODE，支持中文/emoji
+#   scancode — 使用 VkKeyScanExW + 扫描码，兼容 RDP/VNC/旧控制台等
+# type_strategy = "unicode"
 
 # ==================== 热键绑定 ====================
 
@@ -104,7 +118,7 @@ encrypted = true
 #   优先级：binding 级别 > 全局 settings 级别
 #
 # CLI 路径（cli_path）：
-#   可选。未配置时自动搜索常见安装路径（/usr/bin/bw, /usr/local/bin/bw 等）。
+#   可选。未配置时自动搜索常见安装路径（Linux: /usr/bin/bw 等；Windows: bw.exe/bw.cmd）。
 #   配置后以配置值为准。两者都找不到时报告错误。
 #
 # 密码缓存（cache_secs）：
