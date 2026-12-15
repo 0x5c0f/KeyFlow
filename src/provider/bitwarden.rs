@@ -26,7 +26,7 @@ impl BitwardenProvider {
     pub fn new(cli_path: Option<String>) -> Self {
         let resolved = cli_path
             .filter(|p| !p.is_empty())
-            .unwrap_or_else(|| Self::find_bw_cli());
+            .unwrap_or_else(Self::find_bw_cli);
         Self { cli_path: resolved }
     }
 

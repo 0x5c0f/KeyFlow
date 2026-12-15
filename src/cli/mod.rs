@@ -66,6 +66,18 @@ pub enum BindCommands {
         /// Whether content is encrypted (for provider=static)
         #[arg(long, default_value = "false")]
         encrypted: bool,
+        /// Input mode: auto, type, or paste
+        #[arg(long)]
+        input_mode: Option<String>,
+        /// Cache the retrieved password for N seconds (0 = no cache)
+        #[arg(long)]
+        cache_secs: Option<u64>,
+        /// Seconds to wait before clearing the clipboard (0 = don't clear)
+        #[arg(long)]
+        clipboard_clear_after_secs: Option<u64>,
+        /// Path to the provider CLI binary (e.g. bw)
+        #[arg(long)]
+        cli_path: Option<String>,
     },
     /// Remove a binding by name
     Remove {

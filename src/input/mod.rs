@@ -3,6 +3,9 @@
 pub mod keyboard;
 pub mod mouse;
 
+#[cfg(target_os = "linux")]
+pub mod x11;
+
 use crate::error::InputError;
 
 /// Trait for input simulation (keyboard + mouse).
@@ -18,23 +21,45 @@ pub trait InputEngine: Send + Sync {
 
     /// Paste text from clipboard by simulating Ctrl+V.
     fn paste_from_clipboard(&self) -> Result<(), InputError>;
+
+    /// Wait (up to `timeout_ms`) until modifier/trigger keys have been
+    /// physically released before simulating input.
+    fn wait_for_key_release(&self, timeout_ms: u64) {
+        let _ = timeout_ms;
+    }
 }
 
 /// Create the platform-appropriate InputEngine.
 pub fn create_engine() -> Box<dyn InputEngine> {
-    Box::new(EnigoEngine::new())
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(x11::X11InputEngine::new())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        Box::new(EnigoEngine::new())
+    }
 }
 
-/// InputEngine implementation using the `enigo` crate.
+/// InputEngine implementation using the `enigo` crate (non-Linux only).
+#[cfg(not(target_os = "linux"))]
 struct EnigoEngine;
 
+#[cfg(not(target_os = "linux"))]
 impl EnigoEngine {
     fn new() -> Self {
         Self
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 impl InputEngine for EnigoEngine {
+    fn wait_for_key_release(&self, timeout_ms: u64) {
+        // Preserve the historical fixed delay on non-Linux platforms.
+        std::thread::sleep(std::time::Duration::from_millis(timeout_ms.min(300)));
+    }
+
     fn get_mouse_position(&self) -> Result<(i32, i32), InputError> {
         mouse::get_mouse_position()
     }

@@ -91,3 +91,68 @@ impl PasswordProvider for CachedProvider {
         self.inner.name()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct CountingProvider {
+        calls: Arc<AtomicUsize>,
+        value: String,
+    }
+
+    impl PasswordProvider for CountingProvider {
+        fn get_password(&self) -> Result<String, ProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.value.clone())
+        }
+
+        fn name(&self) -> &str {
+            "counting"
+        }
+    }
+
+    #[test]
+    fn caches_repeated_password_fetches() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let inner = Box::new(CountingProvider {
+            calls: Arc::clone(&calls),
+            value: "secret".to_string(),
+        });
+        let cached = CachedProvider::new(inner, 300);
+
+        assert_eq!(cached.get_password().unwrap(), "secret");
+        assert_eq!(cached.get_password().unwrap(), "secret");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn caches_get_password_for() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let inner = Box::new(CountingProvider {
+            calls: Arc::clone(&calls),
+            value: "item-secret".to_string(),
+        });
+        let cached = CachedProvider::new(inner, 300);
+
+        assert_eq!(cached.get_password_for("item-1").unwrap(), "item-secret");
+        assert_eq!(cached.get_password_for("item-1").unwrap(), "item-secret");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn zero_ttl_disables_caching() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let inner = Box::new(CountingProvider {
+            calls: Arc::clone(&calls),
+            value: "secret".to_string(),
+        });
+        let cached = CachedProvider::new(inner, 0);
+
+        assert_eq!(cached.get_password().unwrap(), "secret");
+        assert_eq!(cached.get_password().unwrap(), "secret");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+}

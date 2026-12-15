@@ -6,6 +6,7 @@
 use crate::error::KeyflowError;
 use crate::hotkey::keys;
 use crate::hotkey::{HotkeyCallback, HotkeyManager};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -29,11 +30,15 @@ struct LockModifiers {
 pub struct LinuxHotkeyManager {
     connection: RustConnection,
     root_window: Window,
-    keymap: HashMap<u32, Vec<u8>>,               // keysym -> keycodes
+    keymap: HashMap<u32, Vec<u8>>,                 // keysym -> keycodes
     callbacks: HashMap<(u8, u16), SharedCallback>, // (keycode, base_modifiers) -> callback
-    registered_keys: Vec<(u8, u16)>,              // (keycode, full_modifiers) for cleanup
+    registered_keys: Vec<(u8, u16)>,               // (keycode, full_modifiers) for cleanup
     lock_mods: LockModifiers,
     running: Arc<AtomicBool>,
+    /// Last observed KeyRelease event as (keycode, time). X11 auto-repeat is
+    /// delivered as a KeyRelease immediately followed by a KeyPress with the
+    /// same keycode and timestamp; we use this to ignore repeats.
+    last_key_release: RefCell<Option<(u8, u32)>>,
 }
 
 impl LinuxHotkeyManager {
@@ -58,6 +63,7 @@ impl LinuxHotkeyManager {
             registered_keys: Vec::new(),
             lock_mods,
             running: Arc::new(AtomicBool::new(false)),
+            last_key_release: RefCell::new(None),
         })
     }
 
@@ -87,13 +93,39 @@ impl LinuxHotkeyManager {
         match event {
             Event::KeyPress(ev) => {
                 let keycode = ev.detail;
+                let is_auto_repeat = matches!(
+                    *self.last_key_release.borrow(),
+                    Some((release_keycode, release_time))
+                        if release_keycode == keycode && release_time == ev.time
+                );
+                *self.last_key_release.borrow_mut() = None;
+                if is_auto_repeat {
+                    log::debug!("Ignoring auto-repeat KeyPress: keycode={keycode}");
+                    return;
+                }
+
                 let state: u16 = ev.state.into();
                 let state = state
-                    & !(self.lock_mods.num_lock | self.lock_mods.caps_lock | self.lock_mods.scroll_lock);
+                    & !(self.lock_mods.num_lock
+                        | self.lock_mods.caps_lock
+                        | self.lock_mods.scroll_lock);
                 if let Some(callback) = self.callbacks.get(&(keycode, state)) {
                     log::debug!("Hotkey triggered: keycode={keycode}, state=0x{state:04X}");
+                    // For combo hotkeys the modifier KeyPress events were
+                    // already delivered to the focused application before the
+                    // trigger key was grabbed. Release the active grab so the
+                    // matching modifier KeyRelease events reach the
+                    // application too, instead of leaving it with stuck
+                    // modifiers. Single-key hotkeys need no release.
+                    if state != 0 {
+                        let _ = self.connection.ungrab_keyboard(x11rb::CURRENT_TIME);
+                        let _ = self.connection.flush();
+                    }
                     callback();
                 }
+            }
+            Event::KeyRelease(ev) => {
+                *self.last_key_release.borrow_mut() = Some((ev.detail, ev.time));
             }
             _ => {}
         }
@@ -104,12 +136,13 @@ impl HotkeyManager for LinuxHotkeyManager {
     fn register(&mut self, hotkey: &str, callback: HotkeyCallback) -> Result<(), KeyflowError> {
         let combo = keys::parse_hotkey(hotkey)?;
 
-        let keycodes = self.keymap.get(&combo.keysym).ok_or_else(|| {
-            KeyflowError::HotkeyRegistration {
-                hotkey: hotkey.to_string(),
-                reason: format!("keysym 0x{:04X} not found on keyboard", combo.keysym),
-            }
-        })?;
+        let keycodes =
+            self.keymap
+                .get(&combo.keysym)
+                .ok_or_else(|| KeyflowError::HotkeyRegistration {
+                    hotkey: hotkey.to_string(),
+                    reason: format!("keysym 0x{:04X} not found on keyboard", combo.keysym),
+                })?;
 
         let lock_masks = self.all_lock_masks();
         for &keycode in keycodes {
@@ -139,15 +172,16 @@ impl HotkeyManager for LinuxHotkeyManager {
 
         let shared = Arc::new(callback);
         for &keycode in keycodes {
-            self.callbacks.insert((keycode, combo.modifiers), shared.clone());
+            self.callbacks
+                .insert((keycode, combo.modifiers), shared.clone());
         }
 
-        self.connection.flush().map_err(|e| {
-            KeyflowError::HotkeyRegistration {
+        self.connection
+            .flush()
+            .map_err(|e| KeyflowError::HotkeyRegistration {
                 hotkey: hotkey.to_string(),
                 reason: format!("flush failed: {e}"),
-            }
-        })?;
+            })?;
 
         log::info!(
             "Registered hotkey: {hotkey} (keysym=0x{:04X}, mods=0x{:04X})",
@@ -192,7 +226,9 @@ impl HotkeyManager for LinuxHotkeyManager {
 impl Drop for LinuxHotkeyManager {
     fn drop(&mut self) {
         for &(keycode, modifiers) in &self.registered_keys {
-            let _ = self.connection.ungrab_key(keycode, self.root_window, modifiers.into());
+            let _ = self
+                .connection
+                .ungrab_key(keycode, self.root_window, modifiers.into());
         }
         let _ = self.connection.flush();
         log::debug!("X11 hotkeys ungrabbed");
@@ -222,9 +258,17 @@ fn build_keymap(connection: &RustConnection) -> Result<HashMap<u32, Vec<u8>>, Ke
 
     let reply = connection
         .get_keyboard_mapping(min_keycode, count)
-        .map_err(|e| KeyflowError::Io(std::io::Error::new(std::io::ErrorKind::Other, format!("get_keyboard_mapping failed: {e}"))))?
+        .map_err(|e| {
+            KeyflowError::Io(std::io::Error::other(format!(
+                "get_keyboard_mapping failed: {e}"
+            )))
+        })?
         .reply()
-        .map_err(|e| KeyflowError::Io(std::io::Error::new(std::io::ErrorKind::Other, format!("get_keyboard_mapping reply failed: {e}"))))?;
+        .map_err(|e| {
+            KeyflowError::Io(std::io::Error::other(format!(
+                "get_keyboard_mapping reply failed: {e}"
+            )))
+        })?;
 
     let keysyms_per_keycode = reply.keysyms_per_keycode as usize;
     let mut keymap: HashMap<u32, Vec<u8>> = HashMap::new();
@@ -246,9 +290,17 @@ fn build_keymap(connection: &RustConnection) -> Result<HashMap<u32, Vec<u8>>, Ke
 fn detect_lock_modifiers(connection: &RustConnection) -> Result<LockModifiers, KeyflowError> {
     let reply = connection
         .get_modifier_mapping()
-        .map_err(|e| KeyflowError::Io(std::io::Error::new(std::io::ErrorKind::Other, format!("get_modifier_mapping failed: {e}"))))?
+        .map_err(|e| {
+            KeyflowError::Io(std::io::Error::other(format!(
+                "get_modifier_mapping failed: {e}"
+            )))
+        })?
         .reply()
-        .map_err(|e| KeyflowError::Io(std::io::Error::new(std::io::ErrorKind::Other, format!("get_modifier_mapping reply failed: {e}"))))?;
+        .map_err(|e| {
+            KeyflowError::Io(std::io::Error::other(format!(
+                "get_modifier_mapping reply failed: {e}"
+            )))
+        })?;
     let modmap = &reply.keycodes;
     let per_mod = reply.keycodes_per_modifier() as usize;
 
@@ -262,9 +314,17 @@ fn detect_lock_modifiers(connection: &RustConnection) -> Result<LockModifiers, K
     let count = max_keycode - min_keycode + 1;
     let km_reply = connection
         .get_keyboard_mapping(min_keycode, count)
-        .map_err(|e| KeyflowError::Io(std::io::Error::new(std::io::ErrorKind::Other, format!("get_keyboard_mapping failed: {e}"))))?
+        .map_err(|e| {
+            KeyflowError::Io(std::io::Error::other(format!(
+                "get_keyboard_mapping failed: {e}"
+            )))
+        })?
         .reply()
-        .map_err(|e| KeyflowError::Io(std::io::Error::new(std::io::ErrorKind::Other, format!("get_keyboard_mapping reply failed: {e}"))))?;
+        .map_err(|e| {
+            KeyflowError::Io(std::io::Error::other(format!(
+                "get_keyboard_mapping reply failed: {e}"
+            )))
+        })?;
     let kspkc = km_reply.keysyms_per_keycode as usize;
 
     let has_keysym = |keycode: u8, target: u32| -> bool {

@@ -1,0 +1,597 @@
+//! Linux X11 input implementation using the XTEST extension directly.
+//!
+//! Compared to enigo's x11rb backend this implementation:
+//! - uses a single persistent X11 connection;
+//! - resolves keysyms against the current keyboard layout (level 0/1 of the
+//!   current XKB group) and presses Shift instead of temporarily remapping the
+//!   global keyboard map for every uppercase/symbol character;
+//! - only falls back to a controlled keyboard-map remap for characters that
+//!   are not present in the active layout at all, keeping the remapped keysyms
+//!   in place long enough for clients to translate the key events before
+//!   restoring the map;
+//! - can wait until all physical keys are released before typing.
+
+use crate::error::InputError;
+use crate::input::InputEngine;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use x11rb::connection::Connection;
+use x11rb::protocol::xkb::ConnectionExt as _;
+use x11rb::protocol::xproto::{
+    ConnectionExt as _, ModMask, Window, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, KEY_PRESS_EVENT,
+    KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT,
+};
+use x11rb::protocol::xtest::ConnectionExt as _;
+use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
+
+/// Delay (ms) between synthetic key events. Passed to XTestFakeInput, which
+/// makes the server pace event processing without sleeping our thread.
+const KEY_DELAY_MS: u32 = 1;
+/// Delay (ms) before the synthetic click press/release.
+const CLICK_DELAY_MS: u32 = 2;
+/// Time to wait after clicking for the target application to settle focus.
+const CLICK_SETTLE_MS: u64 = 60;
+/// Time to keep remapped keysyms in place so clients can translate the key
+/// events (clients may lazily query the server keyboard map on MappingNotify).
+const REMAP_SETTLE_MS: u64 = 120;
+/// XKB device spec for the core keyboard (`XkbUseCoreKbd`).
+const XKB_USE_CORE_KBD: u16 = 0x0100;
+/// Poll interval while waiting for physical keys to be released.
+const KEY_RELEASE_POLL_MS: u64 = 5;
+
+pub struct X11InputEngine {
+    state: Mutex<Option<X11State>>,
+}
+
+struct X11State {
+    conn: RustConnection,
+    root: Window,
+}
+
+impl X11State {
+    fn connect() -> Result<Self, String> {
+        let (conn, screen_num) = RustConnection::connect(None)
+            .map_err(|e| format!("Failed to connect to X11 display: {e}"))?;
+        let root = conn
+            .setup()
+            .roots
+            .get(screen_num)
+            .map(|screen| screen.root)
+            .ok_or_else(|| "X11 screen not found".to_string())?;
+        Ok(Self { conn, root })
+    }
+}
+
+impl X11InputEngine {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(None),
+        }
+    }
+
+    fn with_state<T>(
+        &self,
+        make_err: impl Fn(String) -> InputError,
+        f: impl FnOnce(&mut X11State) -> Result<T, InputError>,
+    ) -> Result<T, InputError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| make_err("X11 state mutex poisoned".to_string()))?;
+        if guard.is_none() {
+            *guard = Some(X11State::connect().map_err(&make_err)?);
+        }
+        let state = guard
+            .as_mut()
+            .ok_or_else(|| make_err("X11 state unavailable".to_string()))?;
+        f(state)
+    }
+}
+
+impl Default for X11InputEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InputEngine for X11InputEngine {
+    fn get_mouse_position(&self) -> Result<(i32, i32), InputError> {
+        self.with_state(InputError::MousePositionFailed, |state| {
+            let reply = state
+                .conn
+                .query_pointer(state.root)
+                .map_err(|e| InputError::MousePositionFailed(e.to_string()))?
+                .reply()
+                .map_err(|e| InputError::MousePositionFailed(e.to_string()))?;
+            Ok((i32::from(reply.root_x), i32::from(reply.root_y)))
+        })
+    }
+
+    fn click_at(&self, x: i32, y: i32) -> Result<(), InputError> {
+        let x = i16::try_from(x)
+            .map_err(|_| InputError::ClickFailed(format!("x coordinate out of range: {x}")))?;
+        let y = i16::try_from(y)
+            .map_err(|_| InputError::ClickFailed(format!("y coordinate out of range: {y}")))?;
+
+        self.with_state(InputError::ClickFailed, |state| {
+            // Absolute motion (detail 0), then left button click.
+            state
+                .conn
+                .xtest_fake_input(MOTION_NOTIFY_EVENT, 0, CLICK_DELAY_MS, x11rb::NONE, x, y, 0)
+                .map_err(|e| InputError::ClickFailed(e.to_string()))?;
+            state
+                .conn
+                .xtest_fake_input(BUTTON_PRESS_EVENT, 1, CLICK_DELAY_MS, state.root, 0, 0, 0)
+                .map_err(|e| InputError::ClickFailed(e.to_string()))?;
+            state
+                .conn
+                .xtest_fake_input(BUTTON_RELEASE_EVENT, 1, CLICK_DELAY_MS, state.root, 0, 0, 0)
+                .map_err(|e| InputError::ClickFailed(e.to_string()))?;
+            state
+                .conn
+                .sync()
+                .map_err(|e| InputError::ClickFailed(e.to_string()))?;
+            Ok(())
+        })?;
+
+        std::thread::sleep(Duration::from_millis(CLICK_SETTLE_MS));
+        Ok(())
+    }
+
+    fn type_text(&self, text: &str) -> Result<(), InputError> {
+        self.with_state(InputError::KeystrokeFailed, |state| {
+            inject_text(state, text, false)
+        })
+    }
+
+    fn paste_from_clipboard(&self) -> Result<(), InputError> {
+        self.with_state(InputError::KeystrokeFailed, |state| {
+            inject_text(state, "v", true)
+        })
+    }
+
+    fn wait_for_key_release(&self, timeout_ms: u64) {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let released = self
+                .with_state(InputError::KeystrokeFailed, |state| {
+                    let reply = state
+                        .conn
+                        .query_keymap()
+                        .map_err(|e| InputError::KeystrokeFailed(e.to_string()))?
+                        .reply()
+                        .map_err(|e| InputError::KeystrokeFailed(e.to_string()))?;
+                    Ok(reply.keys.iter().all(|&byte| byte == 0))
+                })
+                .unwrap_or(false);
+            if released || Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(KEY_RELEASE_POLL_MS));
+        }
+    }
+}
+
+/// Snapshot of the current X11 keyboard layout.
+struct Keymap {
+    min_keycode: u8,
+    max_keycode: u8,
+    keysyms_per_keycode: usize,
+    keysyms: Vec<u32>,
+    /// Current XKB group (0-based).
+    group: usize,
+    caps_lock: bool,
+    shift_keycode: Option<u8>,
+    ctrl_keycode: Option<u8>,
+}
+
+impl Keymap {
+    fn query(state: &mut X11State) -> Result<Self, InputError> {
+        let setup = state.conn.setup();
+        let min_keycode = setup.min_keycode;
+        let max_keycode = setup.max_keycode;
+        let count = max_keycode.saturating_sub(min_keycode).saturating_add(1);
+
+        let mapping = state
+            .conn
+            .get_keyboard_mapping(min_keycode, count)
+            .map_err(|e| InputError::KeystrokeFailed(e.to_string()))?
+            .reply()
+            .map_err(|e| InputError::KeystrokeFailed(e.to_string()))?;
+        let keysyms_per_keycode = usize::from(mapping.keysyms_per_keycode);
+        if keysyms_per_keycode == 0 {
+            return Err(InputError::KeystrokeFailed(
+                "X11 returned an empty keyboard mapping".to_string(),
+            ));
+        }
+
+        let modmap = state
+            .conn
+            .get_modifier_mapping()
+            .map_err(|e| InputError::KeystrokeFailed(e.to_string()))?
+            .reply()
+            .map_err(|e| InputError::KeystrokeFailed(e.to_string()))?;
+        let per_modifier = usize::from(modmap.keycodes_per_modifier());
+        let modifier_keycode = |row: usize| -> Option<u8> {
+            if per_modifier == 0 {
+                return None;
+            }
+            let start = row * per_modifier;
+            modmap
+                .keycodes
+                .get(start..start + per_modifier)?
+                .iter()
+                .copied()
+                .find(|&keycode| keycode != 0)
+        };
+        // Modifier rows: 0=Shift, 1=Lock, 2=Control, 3=Mod1 ... 7=Mod5.
+        let shift_keycode = modifier_keycode(0);
+        let ctrl_keycode = modifier_keycode(2);
+
+        // XKB state gives the effective group and locked modifiers. The XKB
+        // extension has to be negotiated first; fall back to the pointer mask
+        // (which includes the Lock modifier) when it is unavailable.
+        let mut xkb_available = false;
+        if let Ok(cookie) = state.conn.xkb_use_extension(1, 0) {
+            if let Ok(reply) = cookie.reply() {
+                xkb_available = reply.supported;
+            }
+        }
+        let (mut caps_lock, raw_group) = if xkb_available {
+            match state.conn.xkb_get_state(XKB_USE_CORE_KBD) {
+                Ok(cookie) => match cookie.reply() {
+                    Ok(reply) => {
+                        let locked: u16 = reply.locked_mods.into();
+                        let caps = locked & u16::from(ModMask::LOCK) != 0;
+                        (caps, u8::from(reply.group))
+                    }
+                    Err(_) => (false, 0),
+                },
+                Err(_) => (false, 0),
+            }
+        } else {
+            (false, 0)
+        };
+        if !xkb_available {
+            if let Ok(cookie) = state.conn.query_pointer(state.root) {
+                if let Ok(reply) = cookie.reply() {
+                    let mask: u16 = reply.mask.into();
+                    caps_lock = mask & u16::from(ModMask::LOCK) != 0;
+                }
+            }
+        }
+
+        // Each XKB group occupies two columns (level 0 and level 1) in the
+        // core keyboard mapping for standard two-level keys.
+        let max_group = keysyms_per_keycode / 2;
+        let group = if usize::from(raw_group) < max_group {
+            usize::from(raw_group)
+        } else {
+            0
+        };
+
+        Ok(Self {
+            min_keycode,
+            max_keycode,
+            keysyms_per_keycode,
+            keysyms: mapping.keysyms,
+            group,
+            caps_lock,
+            shift_keycode,
+            ctrl_keycode,
+        })
+    }
+
+    fn keysym_at(&self, keycode: u8, column: usize) -> Option<u32> {
+        if column >= self.keysyms_per_keycode || keycode < self.min_keycode {
+            return None;
+        }
+        let index = usize::from(keycode - self.min_keycode) * self.keysyms_per_keycode + column;
+        self.keysyms.get(index).copied()
+    }
+
+    /// Resolve `keysym` to `(keycode, shift)` using the current group's level 0
+    /// and level 1 columns.
+    fn resolve(&self, keysym: u32) -> Option<(u8, bool)> {
+        if keysym == 0 {
+            return None;
+        }
+        let col0 = self.group * 2;
+        let col1 = col0 + 1;
+
+        // Prefer an unshifted mapping, then a shifted one.
+        if col0 < self.keysyms_per_keycode {
+            for keycode in self.min_keycode..=self.max_keycode {
+                if self.keysym_at(keycode, col0) == Some(keysym) {
+                    return Some((keycode, false));
+                }
+            }
+        }
+        if col1 < self.keysyms_per_keycode {
+            for keycode in self.min_keycode..=self.max_keycode {
+                if self.keysym_at(keycode, col1) == Some(keysym) {
+                    return Some((keycode, true));
+                }
+            }
+        }
+        None
+    }
+
+    fn is_alpha_keycode(&self, keycode: u8) -> bool {
+        self.keysym_at(keycode, self.group * 2)
+            .map(is_alpha_keysym)
+            .unwrap_or(false)
+    }
+
+    /// Keycodes that have no keysym mapped at any column.
+    fn unused_keycodes(&self) -> Vec<u8> {
+        (self.min_keycode..=self.max_keycode)
+            .filter(|&keycode| {
+                (0..self.keysyms_per_keycode)
+                    .all(|col| self.keysym_at(keycode, col).unwrap_or(0) == 0)
+            })
+            .collect()
+    }
+}
+
+fn is_alpha_keysym(keysym: u32) -> bool {
+    matches!(keysym,
+        0x41..=0x5A | 0x61..=0x7A | 0xC0..=0xD6 | 0xD8..=0xF6 | 0xF8..=0xFF)
+}
+
+/// Convert a char to the X11 keysym that represents it.
+fn keysym_for_char(c: char) -> u32 {
+    let codepoint = c as u32;
+    match c {
+        '\n' | '\r' => 0xFF0D, // Return
+        '\t' => 0xFF09,        // Tab
+        _ if (0x20..=0xFF).contains(&codepoint) => codepoint,
+        _ => 0x0100_0000 | codepoint,
+    }
+}
+
+/// Send a single XTEST key press/release.
+fn send_key(state: &X11State, keycode: u8, press: bool, delay_ms: u32) -> Result<(), InputError> {
+    let event_type = if press {
+        KEY_PRESS_EVENT
+    } else {
+        KEY_RELEASE_EVENT
+    };
+    state
+        .conn
+        .xtest_fake_input(event_type, keycode, delay_ms, state.root, 0, 0, 0)
+        .map_err(|e| InputError::KeystrokeFailed(e.to_string()))
+        .map(|_| ())
+}
+
+/// Inject `text` by simulating key presses. When `hold_ctrl` is true, the
+/// Control key is held around the injected text (used for Ctrl+V paste).
+fn inject_text(state: &mut X11State, text: &str, hold_ctrl: bool) -> Result<(), InputError> {
+    if text.is_empty() {
+        return Ok(());
+    }
+
+    let keymap = Keymap::query(state)?;
+
+    // Resolve every character first so we know which (if any) need a
+    // temporary keyboard mapping.
+    let mut plan: Vec<(u32, Option<(u8, bool)>)> = Vec::with_capacity(text.chars().count());
+    let mut unmapped: Vec<u32> = Vec::new();
+    for c in text.chars() {
+        let keysym = keysym_for_char(c);
+        if keysym == 0 {
+            continue;
+        }
+        let mapping = keymap.resolve(keysym);
+        if mapping.is_none() && !unmapped.contains(&keysym) {
+            unmapped.push(keysym);
+        }
+        plan.push((keysym, mapping));
+    }
+
+    // Map unmapped keysyms onto spare keycodes. The mapping is kept in place
+    // until after all key events have been processed (see restore below).
+    let mut remapped: Vec<u8> = Vec::new();
+    let mut remap_table: Vec<(u32, u8)> = Vec::new();
+    if !unmapped.is_empty() {
+        let spare = keymap.unused_keycodes();
+        if spare.len() < unmapped.len() {
+            return Err(InputError::KeystrokeFailed(format!(
+                "Cannot type {} character(s): only {} unused keycode(s) available",
+                unmapped.len(),
+                spare.len()
+            )));
+        }
+        let per = u8::try_from(keymap.keysyms_per_keycode).map_err(|_| {
+            InputError::KeystrokeFailed("Unsupported keysyms_per_keycode".to_string())
+        })?;
+        for (&keysym, &keycode) in unmapped.iter().zip(spare.iter()) {
+            let syms = vec![keysym; keymap.keysyms_per_keycode];
+            state
+                .conn
+                .change_keyboard_mapping(1, keycode, per, &syms)
+                .map_err(|e| InputError::KeystrokeFailed(e.to_string()))?;
+            remapped.push(keycode);
+            remap_table.push((keysym, keycode));
+        }
+    }
+
+    let ctrl_keycode = if hold_ctrl {
+        Some(keymap.ctrl_keycode.ok_or_else(|| {
+            InputError::KeystrokeFailed("No Control keycode found in modifier map".to_string())
+        })?)
+    } else {
+        None
+    };
+    if let Some(ctrl) = ctrl_keycode {
+        send_key(state, ctrl, true, KEY_DELAY_MS)?;
+    }
+
+    for &(keysym, mapping) in &plan {
+        let (keycode, raw_shift) = match mapping {
+            Some(mapping) => mapping,
+            None => {
+                let keycode = remap_table
+                    .iter()
+                    .find(|(ks, _)| *ks == keysym)
+                    .map(|(_, keycode)| *keycode)
+                    .ok_or_else(|| {
+                        InputError::KeystrokeFailed(format!(
+                            "No keycode mapped for keysym 0x{keysym:X}"
+                        ))
+                    })?;
+                (keycode, false)
+            }
+        };
+
+        // Caps Lock toggles the case of alphabetic keys. Cancel it by
+        // pressing Shift when needed (and vice versa). Shortcuts (Ctrl+V)
+        // must not get an extra Shift, so skip this adjustment when holding
+        // Control for a clipboard paste.
+        let shift = if !hold_ctrl
+            && mapping.is_some()
+            && keymap.caps_lock
+            && keymap.is_alpha_keycode(keycode)
+        {
+            !raw_shift
+        } else {
+            raw_shift
+        };
+
+        if shift {
+            let shift_keycode = keymap.shift_keycode.ok_or_else(|| {
+                InputError::KeystrokeFailed("No Shift keycode found in modifier map".to_string())
+            })?;
+            send_key(state, shift_keycode, true, KEY_DELAY_MS)?;
+            send_key(state, keycode, true, KEY_DELAY_MS)?;
+            send_key(state, keycode, false, KEY_DELAY_MS)?;
+            send_key(state, shift_keycode, false, KEY_DELAY_MS)?;
+        } else {
+            send_key(state, keycode, true, KEY_DELAY_MS)?;
+            send_key(state, keycode, false, KEY_DELAY_MS)?;
+        }
+    }
+
+    if let Some(ctrl) = ctrl_keycode {
+        send_key(state, ctrl, false, KEY_DELAY_MS)?;
+    }
+
+    state
+        .conn
+        .sync()
+        .map_err(|e| InputError::KeystrokeFailed(e.to_string()))?;
+
+    if !remapped.is_empty() {
+        // Give clients time to process MappingNotify and translate the key
+        // events before restoring the original (empty) mapping.
+        std::thread::sleep(Duration::from_millis(REMAP_SETTLE_MS));
+        let per = u8::try_from(keymap.keysyms_per_keycode).map_err(|_| {
+            InputError::KeystrokeFailed("Unsupported keysyms_per_keycode".to_string())
+        })?;
+        let empty = vec![0u32; keymap.keysyms_per_keycode];
+        for keycode in &remapped {
+            state
+                .conn
+                .change_keyboard_mapping(1, *keycode, per, &empty)
+                .map_err(|e| InputError::KeystrokeFailed(e.to_string()))?;
+        }
+        state
+            .conn
+            .sync()
+            .map_err(|e| InputError::KeystrokeFailed(e.to_string()))?;
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a tiny two-level, two-group keymap for tests:
+    /// keycode 10 -> [a, A, a, A]
+    /// keycode 11 -> [1, exclam, 1, exclam]
+    /// keycode 12 -> [space, 0, space, 0]
+    fn test_keymap(group: usize, caps_lock: bool) -> Keymap {
+        Keymap {
+            min_keycode: 10,
+            max_keycode: 13,
+            keysyms_per_keycode: 4,
+            keysyms: vec![
+                0x61, 0x41, 0x61, 0x41, // keycode 10: a A a A
+                0x31, 0x21, 0x31, 0x21, // keycode 11: 1 ! 1 !
+                0x20, 0x00, 0x20, 0x00, // keycode 12: space
+                0x00, 0x00, 0x00, 0x00, // keycode 13: unused
+            ],
+            group,
+            caps_lock,
+            shift_keycode: Some(50),
+            ctrl_keycode: Some(37),
+        }
+    }
+
+    #[test]
+    fn resolves_unshifted_and_shifted_keysyms() {
+        let keymap = test_keymap(0, false);
+        assert_eq!(keymap.resolve(0x61), Some((10, false)));
+        assert_eq!(keymap.resolve(0x41), Some((10, true)));
+        assert_eq!(keymap.resolve(0x31), Some((11, false)));
+        assert_eq!(keymap.resolve(0x21), Some((11, true)));
+        assert_eq!(keymap.resolve(0x20), Some((12, false)));
+        assert_eq!(keymap.resolve(0x7A), None);
+    }
+
+    #[test]
+    fn resolves_using_current_group() {
+        let group0 = test_keymap(0, false);
+        let group1 = test_keymap(1, false);
+        assert_eq!(group0.resolve(0x61), Some((10, false)));
+        assert_eq!(group1.resolve(0x61), Some((10, false)));
+
+        // A keymap where group 1 has different keysyms.
+        let mut keymap = test_keymap(1, false);
+        keymap.keysyms = vec![
+            0x00, 0x00, 0x61, 0x41, // keycode 10: group1 = a A
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(keymap.resolve(0x61), Some((10, false)));
+        assert_eq!(keymap.resolve(0x41), Some((10, true)));
+    }
+
+    #[test]
+    fn caps_lock_inverts_shift_for_alpha_keys() {
+        // The resolution table itself reports the raw shift requirement. The
+        // capslock adjustment happens in inject_text based on is_alpha_keycode.
+        let keymap = test_keymap(0, true);
+        assert!(keymap.caps_lock);
+        assert!(keymap.is_alpha_keycode(10));
+        assert!(!keymap.is_alpha_keycode(11));
+        assert!(!keymap.is_alpha_keycode(12));
+    }
+
+    #[test]
+    fn finds_unused_keycodes() {
+        let keymap = test_keymap(0, false);
+        assert_eq!(keymap.unused_keycodes(), vec![13]);
+    }
+
+    #[test]
+    fn converts_chars_to_keysyms() {
+        assert_eq!(keysym_for_char('a'), 0x61);
+        assert_eq!(keysym_for_char('A'), 0x41);
+        assert_eq!(keysym_for_char(' '), 0x20);
+        assert_eq!(keysym_for_char('!'), 0x21);
+        assert_eq!(keysym_for_char('\n'), 0xFF0D);
+        assert_eq!(keysym_for_char('中'), 0x0100_4E2D);
+    }
+
+    #[test]
+    fn alpha_keysym_detection() {
+        assert!(is_alpha_keysym(0x61));
+        assert!(is_alpha_keysym(0x41));
+        assert!(is_alpha_keysym(0xE9));
+        assert!(!is_alpha_keysym(0x31));
+        assert!(!is_alpha_keysym(0x21));
+    }
+}

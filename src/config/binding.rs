@@ -3,21 +3,16 @@
 use serde::{Deserialize, Serialize};
 
 /// Input mode for a binding — controls how text is delivered to the target field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InputMode {
     /// Default — currently equivalent to `type`. Reserved for future heuristics.
+    #[default]
     Auto,
     /// Character-by-character XTEST input. Works in paste-disabled fields.
     Type,
     /// Ctrl+V clipboard paste. Preserves formatting, fast for CJK.
     Paste,
-}
-
-impl Default for InputMode {
-    fn default() -> Self {
-        Self::Auto
-    }
 }
 
 /// A binding maps a hotkey to a password provider.

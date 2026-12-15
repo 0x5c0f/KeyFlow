@@ -32,7 +32,18 @@ pub fn execute(command: BindCommands) -> Result<()> {
     };
 
     match command {
-        BindCommands::Add { name, hotkey, provider, item_id, content, encrypted } => {
+        BindCommands::Add {
+            name,
+            hotkey,
+            provider,
+            item_id,
+            content,
+            encrypted,
+            input_mode,
+            cache_secs,
+            clipboard_clear_after_secs,
+            cli_path,
+        } => {
             // Validate static provider requirements
             if provider == "static" && content.is_none() {
                 anyhow::bail!("--content is required for provider=static");
@@ -47,6 +58,18 @@ pub fn execute(command: BindCommands) -> Result<()> {
                 anyhow::bail!("--content is required when --encrypted is set");
             }
 
+            let input_mode = match input_mode.as_deref() {
+                None => InputMode::default(),
+                Some(value) => match value.to_ascii_lowercase().as_str() {
+                    "auto" => InputMode::Auto,
+                    "type" => InputMode::Type,
+                    "paste" => InputMode::Paste,
+                    _ => anyhow::bail!(
+                        "invalid --input-mode '{value}' (expected: auto, type, paste)"
+                    ),
+                },
+            };
+
             let binding = Binding {
                 name,
                 hotkey,
@@ -54,10 +77,10 @@ pub fn execute(command: BindCommands) -> Result<()> {
                 item_id,
                 content,
                 encrypted,
-                cli_path: None,
-                input_mode: InputMode::default(),
-                clipboard_clear_after_secs: None,
-                cache_secs: None,
+                cli_path,
+                input_mode,
+                clipboard_clear_after_secs,
+                cache_secs,
             };
             config.bindings.push(binding);
             config.save(&config_path)?;
