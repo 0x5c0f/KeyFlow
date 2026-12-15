@@ -22,6 +22,20 @@ const PASTE_SETTLE_MS: u64 = 50;
 
 /// Run the daemon with the given config.
 pub fn run(config: Config) -> Result<(), KeyflowError> {
+    #[cfg(target_os = "windows")]
+    let _pid_guard = {
+        crate::windows_ipc::ensure_single_instance()
+            .map_err(|e| KeyflowError::Io(std::io::Error::other(e)))?;
+        crate::windows_ipc::write_pid_file(&Config::default_path());
+        struct PidFileGuard;
+        impl Drop for PidFileGuard {
+            fn drop(&mut self) {
+                crate::windows_ipc::remove_pid_file();
+            }
+        }
+        PidFileGuard
+    };
+
     // Set BW_SESSION from config if available
     if let Some(ref session) = config.settings.bw_session {
         if !session.is_empty() {
@@ -30,7 +44,15 @@ pub fn run(config: Config) -> Result<(), KeyflowError> {
         }
     }
 
-    let input_engine: Arc<dyn InputEngine> = Arc::from(input::create_engine());
+    let input_options = input::InputOptions {
+        focus_delay_ms: config.settings.focus_delay_ms,
+        type_delay_ms: config.settings.type_delay_ms,
+        type_strategy: config
+            .settings
+            .type_strategy
+            .unwrap_or(crate::config::binding::TypeStrategy::Unicode),
+    };
+    let input_engine: Arc<dyn InputEngine> = Arc::from(input::create_engine(input_options));
     let clipboard = Arc::new(ClipboardHolder::new());
     let mut hotkey_mgr = hotkey::create_hotkey_manager()?;
 
@@ -133,15 +155,33 @@ pub fn run(config: Config) -> Result<(), KeyflowError> {
     // Handle Ctrl+C — call hotkey_mgr.stop() to break the event loop
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_flag_clone = stop_flag.clone();
-    ctrlc::set_handler(move || {
+    if let Err(e) = ctrlc::set_handler(move || {
         stop_flag_clone.store(true, Ordering::SeqCst);
-    })
-    .map_err(|e| KeyflowError::Io(std::io::Error::other(e.to_string())))?;
+    }) {
+        #[cfg(target_os = "windows")]
+        {
+            // The background agent runs without a console; Ctrl+C handling is
+            // optional there, `keyflow stop` uses the named stop event.
+            log::debug!("Ctrl+C handler unavailable: {e}");
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            return Err(KeyflowError::Io(std::io::Error::other(e.to_string())));
+        }
+    }
 
     // Run the event loop in a thread so we can monitor the stop flag
     let running = hotkey_mgr.running_flag();
     std::thread::spawn(move || {
         while !stop_flag.load(Ordering::SeqCst) {
+            #[cfg(target_os = "windows")]
+            {
+                if crate::windows_ipc::consume_stop_request() {
+                    log::info!("Stop request received, shutting down");
+                    stop_flag.store(true, Ordering::SeqCst);
+                    break;
+                }
+            }
             std::thread::sleep(Duration::from_millis(100));
         }
         running.store(false, Ordering::SeqCst);

@@ -1,30 +1,34 @@
 //! CLI command definitions using clap.
 
-pub mod run;
-pub mod stop;
-pub mod status;
 pub mod bind;
 pub mod config_cmd;
-pub mod unlock;
 pub mod encrypt;
+pub mod run;
+pub mod status;
+pub mod stop;
+pub mod unlock;
 
 use clap::{Parser, Subcommand};
+use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "keyflow", version, about = "Non-paste password input assistant")]
+#[command(
+    name = "keyflow",
+    version,
+    about = "Non-paste password input assistant"
+)]
 pub struct Cli {
+    /// Path to the configuration file (defaults to the platform config path)
+    #[arg(long, global = true, value_name = "PATH")]
+    pub config: Option<PathBuf>,
     #[command(subcommand)]
     pub command: Commands,
 }
 
 #[derive(Subcommand)]
 pub enum Commands {
-    /// Start the KeyFlow daemon (listens for hotkeys)
-    Run {
-        /// Run as background daemon
-        #[arg(long)]
-        daemon: bool,
-    },
+    /// Start the KeyFlow daemon in the foreground (listens for hotkeys)
+    Run,
     /// Stop the running daemon
     Stop,
     /// Show daemon and Bitwarden status
@@ -42,6 +46,22 @@ pub enum Commands {
         /// Plaintext to encrypt (if omitted, reads from stdin)
         plaintext: Option<String>,
     },
+    /// Manage per-user autostart (Windows only)
+    #[cfg(target_os = "windows")]
+    #[command(subcommand)]
+    Autostart(AutostartCommands),
+}
+
+/// Autostart management commands (Windows only).
+#[cfg(target_os = "windows")]
+#[derive(Subcommand)]
+pub enum AutostartCommands {
+    /// Enable autostart at user logon (HKCU Run)
+    Install,
+    /// Disable autostart
+    Uninstall,
+    /// Show autostart status
+    Status,
 }
 
 #[derive(Subcommand)]

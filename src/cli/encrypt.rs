@@ -16,7 +16,7 @@ pub fn execute(plaintext: Option<String>) -> Result<()> {
         Config::load(&config_path)?
     } else {
         bail!(
-            "Config file not found at: {}\nRun 'keyflow config init' first.",
+            "Config file not found at: {}\nCreate the config file or pass --config <PATH>.",
             config_path.display()
         );
     };

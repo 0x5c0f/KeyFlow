@@ -2,10 +2,23 @@
 
 pub mod binding;
 
-use crate::config::binding::Binding;
+use crate::config::binding::{Binding, TypeStrategy};
 use crate::error::KeyflowError;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::OnceLock;
+
+static CONFIG_PATH_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Override the config file path for this process (set from `--config`).
+pub fn set_path_override(path: PathBuf) {
+    let _ = CONFIG_PATH_OVERRIDE.set(path);
+}
+
+/// Return the explicit `--config` path if one was set.
+pub fn path_override() -> Option<PathBuf> {
+    CONFIG_PATH_OVERRIDE.get().cloned()
+}
 
 /// Top-level configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -30,6 +43,17 @@ pub struct Settings {
     /// Used by `keyflow encrypt` to encrypt and by daemon to decrypt.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub encryption_key: Option<String>,
+    /// Delay (ms) after clicking the target before typing/pasting.
+    /// None uses the platform default (Linux 60ms, Windows 120ms).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focus_delay_ms: Option<u64>,
+    /// Delay (ms) between simulated key events/characters.
+    /// None uses the platform default (Linux 1ms, Windows 2ms).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type_delay_ms: Option<u64>,
+    /// Keyboard injection strategy for `input_mode = "type"` on Windows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type_strategy: Option<TypeStrategy>,
 }
 
 impl Default for Settings {
@@ -38,6 +62,9 @@ impl Default for Settings {
             clipboard_clear_after_secs: default_clipboard_clear(),
             bw_session: None,
             encryption_key: None,
+            focus_delay_ms: None,
+            type_delay_ms: None,
+            type_strategy: None,
         }
     }
 }
@@ -47,8 +74,12 @@ fn default_clipboard_clear() -> u64 {
 }
 
 impl Config {
-    /// Get the default config file path for the current platform.
+    /// Get the config file path (the `--config` override if set, otherwise
+    /// the platform default).
     pub fn default_path() -> PathBuf {
+        if let Some(path) = path_override() {
+            return path;
+        }
         let config_dir = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
         config_dir.join("keyflow").join("keyflow.toml")
     }

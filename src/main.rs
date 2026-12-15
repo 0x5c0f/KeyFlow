@@ -11,14 +11,25 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
+    if let Some(path) = cli.config {
+        let absolute = std::path::absolute(&path).unwrap_or(path);
+        keyflow::config::set_path_override(absolute);
+    }
+
     match cli.command {
-        Commands::Run { daemon } => keyflow::cli::run::execute(daemon)?,
+        Commands::Run => keyflow::cli::run::execute()?,
         Commands::Stop => keyflow::cli::stop::execute()?,
         Commands::Status => keyflow::cli::status::execute()?,
         Commands::Bind(cmd) => keyflow::cli::bind::execute(cmd)?,
         Commands::Config(cmd) => keyflow::cli::config_cmd::execute(cmd)?,
         Commands::Unlock => keyflow::cli::unlock::execute()?,
         Commands::Encrypt { plaintext } => keyflow::cli::encrypt::execute(plaintext)?,
+        #[cfg(target_os = "windows")]
+        Commands::Autostart(cmd) => match cmd {
+            keyflow::cli::AutostartCommands::Install => keyflow::autostart::install()?,
+            keyflow::cli::AutostartCommands::Uninstall => keyflow::autostart::uninstall()?,
+            keyflow::cli::AutostartCommands::Status => keyflow::autostart::status()?,
+        },
     }
 
     Ok(())

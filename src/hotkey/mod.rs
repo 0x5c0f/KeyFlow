@@ -4,6 +4,8 @@ pub mod keys;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(target_os = "windows")]
+pub mod windows;
 
 use crate::error::KeyflowError;
 use std::sync::Arc;
@@ -37,8 +39,7 @@ pub fn create_hotkey_manager() -> Result<Box<dyn HotkeyManager>, KeyflowError> {
 
     #[cfg(target_os = "windows")]
     {
-        // TODO: Windows implementation
-        unimplemented!("Windows hotkey manager not yet implemented")
+        Ok(Box::new(windows::WindowsHotkeyManager::new()?))
     }
 
     #[cfg(target_os = "macos")]

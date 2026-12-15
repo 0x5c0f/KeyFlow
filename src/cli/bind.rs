@@ -1,13 +1,11 @@
+use crate::cli::BindCommands;
 use crate::config::binding::{Binding, InputMode};
 use crate::config::Config;
-use crate::cli::BindCommands;
 use anyhow::Result;
 
 /// Calculate the display width of a string, accounting for CJK characters (2 columns each).
 fn display_width(s: &str) -> usize {
-    s.chars().map(|c| {
-        if c.is_ascii() { 1 } else { 2 }
-    }).sum()
+    s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
 }
 
 /// Pad a string to a target display width with spaces.
@@ -44,7 +42,20 @@ pub fn execute(command: BindCommands) -> Result<()> {
             clipboard_clear_after_secs,
             cli_path,
         } => {
-            // Validate static provider requirements
+            // Validate provider / hotkey requirements
+            if !matches!(provider.as_str(), "clipboard" | "bitwarden" | "static") {
+                anyhow::bail!(
+                    "invalid --provider '{provider}' (expected: clipboard, bitwarden, static)"
+                );
+            }
+            crate::hotkey::keys::parse_hotkey(&hotkey)
+                .map_err(|e| anyhow::anyhow!("invalid --hotkey: {e}"))?;
+            if provider == "bitwarden" && item_id.is_none() {
+                anyhow::bail!("--item-id is required for provider=bitwarden");
+            }
+            if provider != "bitwarden" && cli_path.is_some() {
+                anyhow::bail!("--cli-path is only valid for provider=bitwarden");
+            }
             if provider == "static" && content.is_none() {
                 anyhow::bail!("--content is required for provider=static");
             }
@@ -82,9 +93,10 @@ pub fn execute(command: BindCommands) -> Result<()> {
                 clipboard_clear_after_secs,
                 cache_secs,
             };
+            let summary = format!("Binding added: {} ({})", binding.name, binding.hotkey);
             config.bindings.push(binding);
             config.save(&config_path)?;
-            println!("Binding added: {} ({})", config.bindings.last().unwrap().name, config.bindings.last().unwrap().hotkey);
+            println!("{summary}");
         }
         BindCommands::Remove { name } => {
             let before = config.bindings.len();
@@ -116,7 +128,10 @@ pub fn execute(command: BindCommands) -> Result<()> {
                     pad_to_width("MODE", w_mode),
                     pad_to_width("CLEAR", w_clear),
                 );
-                println!("{}", "-".repeat(w_name + w_hotkey + w_provider + w_mode + w_clear + 4));
+                println!(
+                    "{}",
+                    "-".repeat(w_name + w_hotkey + w_provider + w_mode + w_clear + 4)
+                );
 
                 // Rows
                 for b in &config.bindings {

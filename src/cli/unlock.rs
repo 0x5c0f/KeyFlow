@@ -1,8 +1,7 @@
+use crate::config::Config;
+use crate::provider::bitwarden;
 use anyhow::Result;
 use std::io::Write;
-use std::process::Command;
-
-use crate::config::Config;
 
 pub fn execute() -> Result<()> {
     let config_path = Config::default_path();
@@ -18,9 +17,8 @@ pub fn execute() -> Result<()> {
     };
 
     // Check current status
-    let status = Command::new("bw")
-        .args(["status"])
-        .output()?;
+    let bw = bitwarden::resolve_bw_cli(None);
+    let status = bitwarden::bw_command(&bw).args(["status"]).output()?;
 
     let stdout = String::from_utf8_lossy(&status.stdout);
     if stdout.contains("\"unlocked\"") {
@@ -47,7 +45,7 @@ pub fn execute() -> Result<()> {
     }
 
     // Unlock using password via stdin
-    let output = Command::new("bw")
+    let output = bitwarden::bw_command(&bw)
         .args(["unlock", "--raw", "--passwordenv", "BW_PASSWORD"])
         .env("BW_PASSWORD", &password)
         .output()?;

@@ -11,7 +11,8 @@ fn test_binding_creation() {
         encrypted: false,
         cli_path: None,
         input_mode: InputMode::default(),
-        clipboard_clear_after_secs: None, cache_secs: None,
+        clipboard_clear_after_secs: None,
+        cache_secs: None,
     };
     assert_eq!(binding.name, "test");
     assert_eq!(binding.hotkey, "F7");
@@ -33,7 +34,8 @@ fn test_binding_with_item_id() {
         encrypted: false,
         cli_path: Some("/usr/local/bin/bw".to_string()),
         input_mode: InputMode::Type,
-        clipboard_clear_after_secs: Some(0), cache_secs: Some(300),
+        clipboard_clear_after_secs: Some(0),
+        cache_secs: Some(300),
     };
     assert_eq!(binding.item_id.as_deref(), Some("abc-123"));
     assert_eq!(binding.cli_path.as_deref(), Some("/usr/local/bin/bw"));
@@ -71,7 +73,10 @@ cli_path = "/usr/local/bin/bw"
     assert_eq!(config.bindings.len(), 2);
     assert_eq!(config.bindings[0].name, "test");
     assert!(config.bindings[0].cli_path.is_none());
-    assert_eq!(config.bindings[1].cli_path.as_deref(), Some("/usr/local/bin/bw"));
+    assert_eq!(
+        config.bindings[1].cli_path.as_deref(),
+        Some("/usr/local/bin/bw")
+    );
 }
 
 #[test]
@@ -136,6 +141,27 @@ provider = "static"
 content = "hello"
 "#;
     let config: Config = toml::from_str(toml_str).unwrap();
-    assert!(!config.bindings[0].encrypted, "encrypted should default to false when not specified");
+    assert!(
+        !config.bindings[0].encrypted,
+        "encrypted should default to false when not specified"
+    );
     assert_eq!(config.bindings[0].content.as_deref(), Some("hello"));
+}
+
+#[test]
+fn test_input_timing_and_strategy_settings() {
+    let toml_str = r#"
+[settings]
+clipboard_clear_after_secs = 5
+focus_delay_ms = 250
+type_delay_ms = 5
+type_strategy = "scancode"
+"#;
+    let config: Config = toml::from_str(toml_str).unwrap();
+    assert_eq!(config.settings.focus_delay_ms, Some(250));
+    assert_eq!(config.settings.type_delay_ms, Some(5));
+    assert_eq!(
+        config.settings.type_strategy,
+        Some(keyflow::config::binding::TypeStrategy::Scancode)
+    );
 }

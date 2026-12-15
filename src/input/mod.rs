@@ -1,12 +1,35 @@
 //! Input simulation — keyboard and mouse control.
 
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub mod keyboard;
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub mod mouse;
 
+#[cfg(target_os = "windows")]
+pub mod win;
 #[cfg(target_os = "linux")]
 pub mod x11;
 
+use crate::config::binding::TypeStrategy;
 use crate::error::InputError;
+
+/// Platform-independent input tuning options.
+#[derive(Debug, Clone, Copy)]
+pub struct InputOptions {
+    pub focus_delay_ms: Option<u64>,
+    pub type_delay_ms: Option<u64>,
+    pub type_strategy: TypeStrategy,
+}
+
+impl Default for InputOptions {
+    fn default() -> Self {
+        Self {
+            focus_delay_ms: None,
+            type_delay_ms: None,
+            type_strategy: TypeStrategy::Unicode,
+        }
+    }
+}
 
 /// Trait for input simulation (keyboard + mouse).
 pub trait InputEngine: Send + Sync {
@@ -31,30 +54,36 @@ pub trait InputEngine: Send + Sync {
 }
 
 /// Create the platform-appropriate InputEngine.
-pub fn create_engine() -> Box<dyn InputEngine> {
+pub fn create_engine(options: InputOptions) -> Box<dyn InputEngine> {
     #[cfg(target_os = "linux")]
     {
-        Box::new(x11::X11InputEngine::new())
+        Box::new(x11::X11InputEngine::new(options))
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
     {
+        Box::new(win::WindowsInputEngine::new(options))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = options;
         Box::new(EnigoEngine::new())
     }
 }
 
-/// InputEngine implementation using the `enigo` crate (non-Linux only).
-#[cfg(not(target_os = "linux"))]
+/// InputEngine implementation using the `enigo` crate (non-Linux/Windows only).
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 struct EnigoEngine;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 impl EnigoEngine {
     fn new() -> Self {
         Self
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 impl InputEngine for EnigoEngine {
     fn wait_for_key_release(&self, timeout_ms: u64) -> bool {
         // Preserve the historical fixed delay on non-Linux platforms.

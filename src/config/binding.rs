@@ -15,6 +15,20 @@ pub enum InputMode {
     Paste,
 }
 
+/// Strategy used by `input_mode = "type"` on Windows.
+///
+/// Linux ignores this setting (its X11 backend resolves keysyms against the
+/// current keyboard layout). `unicode` sends `KEYEVENTF_UNICODE` input, which
+/// works for most modern apps. `scancode` uses `VkKeyScanExW` + scan codes for
+/// legacy apps, RDP/VNC clients or consoles that ignore Unicode injection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TypeStrategy {
+    #[default]
+    Unicode,
+    Scancode,
+}
+
 /// A binding maps a hotkey to a password provider.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Binding {

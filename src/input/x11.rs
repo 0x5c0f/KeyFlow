@@ -12,7 +12,7 @@
 //! - can wait until all physical keys are released before typing.
 
 use crate::error::InputError;
-use crate::input::InputEngine;
+use crate::input::{InputEngine, InputOptions};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
@@ -42,6 +42,8 @@ const KEY_RELEASE_POLL_MS: u64 = 5;
 
 pub struct X11InputEngine {
     state: Mutex<Option<X11State>>,
+    click_settle_ms: u64,
+    key_delay_ms: u32,
 }
 
 struct X11State {
@@ -64,9 +66,16 @@ impl X11State {
 }
 
 impl X11InputEngine {
-    pub fn new() -> Self {
+    pub fn new(options: InputOptions) -> Self {
+        let click_settle_ms = options.focus_delay_ms.unwrap_or(CLICK_SETTLE_MS);
+        let key_delay_ms = options
+            .type_delay_ms
+            .and_then(|ms| u32::try_from(ms).ok())
+            .unwrap_or(KEY_DELAY_MS);
         Self {
             state: Mutex::new(None),
+            click_settle_ms,
+            key_delay_ms,
         }
     }
 
@@ -122,7 +131,7 @@ fn is_key_down(keys: &[u8; 32], keycode: u8) -> bool {
 
 impl Default for X11InputEngine {
     fn default() -> Self {
-        Self::new()
+        Self::new(InputOptions::default())
     }
 }
 
@@ -166,13 +175,13 @@ impl InputEngine for X11InputEngine {
             Ok(())
         })?;
 
-        std::thread::sleep(Duration::from_millis(CLICK_SETTLE_MS));
+        std::thread::sleep(Duration::from_millis(self.click_settle_ms));
         Ok(())
     }
 
     fn type_text(&self, text: &str) -> Result<(), InputError> {
         self.with_state(InputError::KeystrokeFailed, |state| {
-            inject_text(state, text, false)
+            inject_text(state, text, false, self.key_delay_ms)
         })
     }
 
@@ -180,9 +189,13 @@ impl InputEngine for X11InputEngine {
         self.with_state(InputError::KeystrokeFailed, |state| {
             let class = focused_window_class(state);
             match select_paste_shortcut(class.as_deref()) {
-                PasteShortcut::CtrlV => inject_text(state, "v", true),
-                PasteShortcut::CtrlShiftV => send_paste_shortcut(state, 0x76, true, true),
-                PasteShortcut::ShiftInsert => send_paste_shortcut(state, 0xFF63, false, true),
+                PasteShortcut::CtrlV => inject_text(state, "v", true, self.key_delay_ms),
+                PasteShortcut::CtrlShiftV => {
+                    send_paste_shortcut(state, 0x76, true, true, self.key_delay_ms)
+                }
+                PasteShortcut::ShiftInsert => {
+                    send_paste_shortcut(state, 0xFF63, false, true, self.key_delay_ms)
+                }
             }
         })
     }
@@ -507,6 +520,7 @@ fn send_paste_shortcut(
     keysym: u32,
     use_ctrl: bool,
     use_shift: bool,
+    delay_ms: u32,
 ) -> Result<(), InputError> {
     let keymap = Keymap::query(state)?;
     let (keycode, raw_shift) = keymap.resolve(keysym).ok_or_else(|| {
@@ -528,18 +542,18 @@ fn send_paste_shortcut(
     };
 
     if let Some(ctrl) = ctrl_keycode {
-        send_key(state, ctrl, true, KEY_DELAY_MS)?;
+        send_key(state, ctrl, true, delay_ms)?;
     }
     if let Some(shift) = shift_keycode {
-        send_key(state, shift, true, KEY_DELAY_MS)?;
+        send_key(state, shift, true, delay_ms)?;
     }
-    send_key(state, keycode, true, KEY_DELAY_MS)?;
-    send_key(state, keycode, false, KEY_DELAY_MS)?;
+    send_key(state, keycode, true, delay_ms)?;
+    send_key(state, keycode, false, delay_ms)?;
     if let Some(shift) = shift_keycode {
-        send_key(state, shift, false, KEY_DELAY_MS)?;
+        send_key(state, shift, false, delay_ms)?;
     }
     if let Some(ctrl) = ctrl_keycode {
-        send_key(state, ctrl, false, KEY_DELAY_MS)?;
+        send_key(state, ctrl, false, delay_ms)?;
     }
     state
         .conn
@@ -675,7 +689,12 @@ fn restore_keyboard_range(
 
 /// Inject `text` by simulating key presses. When `hold_ctrl` is true, the
 /// Control key is held around the injected text (used for Ctrl+V paste).
-fn inject_text(state: &mut X11State, text: &str, hold_ctrl: bool) -> Result<(), InputError> {
+fn inject_text(
+    state: &mut X11State,
+    text: &str,
+    hold_ctrl: bool,
+    delay_ms: u32,
+) -> Result<(), InputError> {
     if text.is_empty() {
         return Ok(());
     }
@@ -725,7 +744,7 @@ fn inject_text(state: &mut X11State, text: &str, hold_ctrl: bool) -> Result<(), 
         None
     };
     if let Some(ctrl) = ctrl_keycode {
-        send_key(state, ctrl, true, KEY_DELAY_MS)?;
+        send_key(state, ctrl, true, delay_ms)?;
     }
 
     let send_result = (|| -> Result<(), InputError> {
@@ -783,13 +802,13 @@ fn inject_text(state: &mut X11State, text: &str, hold_ctrl: bool) -> Result<(), 
                             "No Shift keycode found in modifier map".to_string(),
                         )
                     })?;
-                    send_key(state, shift_keycode, true, KEY_DELAY_MS)?;
-                    send_key(state, keycode, true, KEY_DELAY_MS)?;
-                    send_key(state, keycode, false, KEY_DELAY_MS)?;
-                    send_key(state, shift_keycode, false, KEY_DELAY_MS)?;
+                    send_key(state, shift_keycode, true, delay_ms)?;
+                    send_key(state, keycode, true, delay_ms)?;
+                    send_key(state, keycode, false, delay_ms)?;
+                    send_key(state, shift_keycode, false, delay_ms)?;
                 } else {
-                    send_key(state, keycode, true, KEY_DELAY_MS)?;
-                    send_key(state, keycode, false, KEY_DELAY_MS)?;
+                    send_key(state, keycode, true, delay_ms)?;
+                    send_key(state, keycode, false, delay_ms)?;
                 }
             }
 
@@ -813,7 +832,7 @@ fn inject_text(state: &mut X11State, text: &str, hold_ctrl: bool) -> Result<(), 
     })();
 
     if let Some(ctrl) = ctrl_keycode {
-        let _ = send_key(state, ctrl, false, KEY_DELAY_MS);
+        let _ = send_key(state, ctrl, false, delay_ms);
     }
     let _ = state.conn.sync();
     send_result

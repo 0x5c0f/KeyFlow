@@ -20,6 +20,11 @@ impl Default for ClipboardProvider {
 
 impl PasswordProvider for ClipboardProvider {
     fn get_password(&self) -> Result<String, ProviderError> {
+        // Serialize clipboard access with ClipboardHolder (Windows clipboard
+        // is a process-global resource and concurrent opens can fail).
+        let _global = crate::clipboard_holder::CLIPBOARD_LOCK
+            .lock()
+            .map_err(|_| ProviderError::ClipboardError("Clipboard lock poisoned".to_string()))?;
         let mut clipboard = arboard::Clipboard::new().map_err(|e| {
             ProviderError::ClipboardError(format!("Failed to access clipboard: {e}"))
         })?;
