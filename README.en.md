@@ -169,7 +169,7 @@ Each binding can configure `input_mode` to control how text is delivered:
 |------|----------|----------|
 | `auto` | Default, equivalent to `type` | Safe default when not configured |
 | `type` | Character-by-character keyboard input | Paste-disabled fields (VNC, password boxes) |
-| `paste` | Ctrl+V clipboard paste | Normal editors (preserves formatting) |
+| `paste` | Clipboard paste (Ctrl+V in normal apps; terminal shortcuts Ctrl+Shift+V / Shift+Insert in terminals) | Normal editors and terminals (preserves formatting) |
 
 **Configuration Example:**
 
@@ -262,7 +262,7 @@ clipboard_clear_after_secs = 0
 
 **Behavior:** When the delay expires, if the clipboard still contains the input text, KeyFlow restores the clipboard content that was there before input (or clears it if the previous content was not text). If the user copied new content during the wait period, it is left untouched.
 
-**Paste mode:** KeyFlow keeps ownership of the clipboard (X11 selection owner) during the paste, so Ctrl+V always receives the intended content and does not fail or paste stale content on the first attempt.
+**Paste mode:** KeyFlow keeps ownership of the clipboard (X11 selection owner) during the paste, so the paste always receives the intended content and does not fail or paste stale content on the first attempt. Normal applications receive Ctrl+V; when the focused window is a terminal (GNOME Terminal, Konsole, xterm, Alacritty, kitty, etc.), KeyFlow automatically uses the terminal paste shortcut (Ctrl+Shift+V or Shift+Insert), avoiding quoted-insert behavior (`^M`) in terminals.
 
 ## CLI Commands
 

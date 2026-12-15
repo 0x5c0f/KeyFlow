@@ -169,7 +169,7 @@ keyflow run --daemon
 |------|------|---------|
 | `auto` | 默认，等同于 `type` | 未配置时的安全默认值 |
 | `type` | 逐字符键盘输入 | 禁粘贴字段（VNC、密码框） |
-| `paste` | Ctrl+V 剪贴板粘贴 | 正常编辑器（保留格式） |
+| `paste` | 剪贴板粘贴（普通应用 Ctrl+V；终端自动改用 Ctrl+Shift+V / Shift+Insert） | 正常编辑器、终端（保留格式） |
 
 **配置示例：**
 
@@ -262,7 +262,7 @@ clipboard_clear_after_secs = 0
 
 **行为：** 延迟时间到达后，如果剪贴板内容仍为本次输入的文本，KeyFlow 会将其恢复为输入前的内容（原内容不是文本时清空）；如果用户在等待期间复制了新内容，不会误删。
 
-**粘贴模式：** 粘贴期间 KeyFlow 会保持对剪贴板的占用（X11 selection owner），确保 Ctrl+V 拿到的是本次输入内容，避免第一次粘贴失败或粘到旧剪贴板内容。
+**粘贴模式：** 粘贴期间 KeyFlow 会保持对剪贴板的占用（X11 selection owner），确保粘贴拿到的是本次输入内容，避免第一次粘贴失败或粘到旧剪贴板内容。普通应用模拟 Ctrl+V；检测到终端窗口（GNOME Terminal、Konsole、xterm、Alacritty、kitty 等）时会自动改用终端粘贴快捷键（Ctrl+Shift+V 或 Shift+Insert），避免在终端里变成 quoted-insert（出现 `^M`）。
 
 ## CLI 命令
 

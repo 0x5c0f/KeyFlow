@@ -96,7 +96,7 @@ encrypted = true
 # 输入模式（input_mode）：
 #   auto   — 默认，等同于 type
 #   type   — 逐字符键盘输入，绕过禁粘贴字段
-#   paste  — Ctrl+V 剪贴板粘贴，保留格式
+#   paste  — 剪贴板粘贴，保留格式（普通应用 Ctrl+V；终端自动用 Ctrl+Shift+V / Shift+Insert）
 #
 # 剪贴板清理（clipboard_clear_after_secs）：
 #   > 0 — 输入完成后 N 秒恢复输入前的剪贴板（仅当内容未变化时）
