@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::xkb::ConnectionExt as _;
 use x11rb::protocol::xproto::{
-    ConnectionExt as _, ModMask, Window, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, KEY_PRESS_EVENT,
-    KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT,
+    AtomEnum, ConnectionExt as _, ModMask, Window, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT,
+    KEY_PRESS_EVENT, KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
@@ -178,7 +178,12 @@ impl InputEngine for X11InputEngine {
 
     fn paste_from_clipboard(&self) -> Result<(), InputError> {
         self.with_state(InputError::KeystrokeFailed, |state| {
-            inject_text(state, "v", true)
+            let class = focused_window_class(state);
+            match select_paste_shortcut(class.as_deref()) {
+                PasteShortcut::CtrlV => inject_text(state, "v", true),
+                PasteShortcut::CtrlShiftV => send_paste_shortcut(state, 0x76, true, true),
+                PasteShortcut::ShiftInsert => send_paste_shortcut(state, 0xFF63, false, true),
+            }
         })
     }
 
@@ -392,6 +397,157 @@ fn keysym_for_char(c: char) -> u32 {
     }
 }
 
+/// Paste shortcut to simulate, chosen from the focused application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PasteShortcut {
+    CtrlV,
+    CtrlShiftV,
+    ShiftInsert,
+}
+
+fn is_terminal_class(class: &str) -> bool {
+    if class.contains("terminal") {
+        return true;
+    }
+    class.split_whitespace().any(|token| {
+        matches!(
+            token,
+            "xterm"
+                | "uxterm"
+                | "rxvt"
+                | "urxvt"
+                | "alacritty"
+                | "kitty"
+                | "konsole"
+                | "terminator"
+                | "tilix"
+                | "wezterm"
+                | "foot"
+                | "st"
+                | "st-256color"
+                | "qterminal"
+                | "lxterminal"
+                | "sakura"
+                | "yakuake"
+                | "contour"
+                | "ghostty"
+                | "rio"
+        ) || token.starts_with("urxvt")
+    })
+}
+
+fn is_xterm_class(class: &str) -> bool {
+    class
+        .split_whitespace()
+        .any(|token| matches!(token, "xterm" | "uxterm" | "rxvt") || token.starts_with("urxvt"))
+}
+
+/// Decide which paste shortcut to use for a focused window class.
+fn select_paste_shortcut(window_class: Option<&str>) -> PasteShortcut {
+    let Some(class) = window_class else {
+        return PasteShortcut::CtrlV;
+    };
+    if !is_terminal_class(class) {
+        return PasteShortcut::CtrlV;
+    }
+    if is_xterm_class(class) {
+        PasteShortcut::ShiftInsert
+    } else {
+        PasteShortcut::CtrlShiftV
+    }
+}
+
+/// WM_CLASS of the currently focused window, walking up to the top-level
+/// window when the focus is on a child window.
+fn focused_window_class(state: &mut X11State) -> Option<String> {
+    let focus = state.conn.get_input_focus().ok()?.reply().ok()?.focus;
+    // None (0) / PointerRoot (1) do not belong to an application window.
+    if focus <= 1 {
+        return None;
+    }
+    let mut window = focus;
+    for _ in 0..8 {
+        if let Some(class) = window_class(state, window) {
+            return Some(class);
+        }
+        if window == state.root {
+            break;
+        }
+        let tree = state.conn.query_tree(window).ok()?.reply().ok()?;
+        if tree.parent == 0 || tree.parent == window {
+            break;
+        }
+        window = tree.parent;
+    }
+    None
+}
+
+fn window_class(state: &mut X11State, window: Window) -> Option<String> {
+    let reply = state
+        .conn
+        .get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 128)
+        .ok()?
+        .reply()
+        .ok()?;
+    if reply.format != 8 || reply.value.is_empty() {
+        return None;
+    }
+    let value = String::from_utf8_lossy(&reply.value).to_lowercase();
+    let parts: Vec<&str> = value.split('\0').filter(|part| !part.is_empty()).collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+/// Send a paste shortcut as `[Ctrl] [Shift] <keysym>`.
+fn send_paste_shortcut(
+    state: &mut X11State,
+    keysym: u32,
+    use_ctrl: bool,
+    use_shift: bool,
+) -> Result<(), InputError> {
+    let keymap = Keymap::query(state)?;
+    let (keycode, raw_shift) = keymap.resolve(keysym).ok_or_else(|| {
+        InputError::KeystrokeFailed(format!("Keysym 0x{keysym:X} not found in keyboard layout"))
+    })?;
+    let ctrl_keycode = if use_ctrl {
+        Some(keymap.ctrl_keycode.ok_or_else(|| {
+            InputError::KeystrokeFailed("No Control keycode found in modifier map".to_string())
+        })?)
+    } else {
+        None
+    };
+    let shift_keycode = if use_shift || raw_shift {
+        Some(keymap.shift_keycode.ok_or_else(|| {
+            InputError::KeystrokeFailed("No Shift keycode found in modifier map".to_string())
+        })?)
+    } else {
+        None
+    };
+
+    if let Some(ctrl) = ctrl_keycode {
+        send_key(state, ctrl, true, KEY_DELAY_MS)?;
+    }
+    if let Some(shift) = shift_keycode {
+        send_key(state, shift, true, KEY_DELAY_MS)?;
+    }
+    send_key(state, keycode, true, KEY_DELAY_MS)?;
+    send_key(state, keycode, false, KEY_DELAY_MS)?;
+    if let Some(shift) = shift_keycode {
+        send_key(state, shift, false, KEY_DELAY_MS)?;
+    }
+    if let Some(ctrl) = ctrl_keycode {
+        send_key(state, ctrl, false, KEY_DELAY_MS)?;
+    }
+    state
+        .conn
+        .sync()
+        .map_err(|e| InputError::KeystrokeFailed(e.to_string()))?;
+    Ok(())
+}
+
 /// Send a single XTEST key press/release.
 fn send_key(state: &X11State, keycode: u8, press: bool, delay_ms: u32) -> Result<(), InputError> {
     let event_type = if press {
@@ -448,6 +604,75 @@ fn partition_batches(plan: &[PlannedChar], capacity: usize) -> Vec<(usize, usize
     batches
 }
 
+/// Apply temporary keysym overrides to a set of keycodes using a single
+/// ChangeKeyboardMapping request spanning from the lowest to the highest
+/// overridden keycode. Returns the changed range for restoration, or None if
+/// there is nothing to override.
+fn apply_keyboard_overrides(
+    state: &mut X11State,
+    keymap: &Keymap,
+    overrides: &[(u32, u8)],
+) -> Result<Option<(u8, u8)>, InputError> {
+    if overrides.is_empty() {
+        return Ok(None);
+    }
+    let first = overrides
+        .iter()
+        .map(|&(_, keycode)| keycode)
+        .min()
+        .ok_or_else(|| InputError::KeystrokeFailed("Empty keyboard override".to_string()))?;
+    let last = overrides
+        .iter()
+        .map(|&(_, keycode)| keycode)
+        .max()
+        .ok_or_else(|| InputError::KeystrokeFailed("Empty keyboard override".to_string()))?;
+    let count = last - first + 1;
+    let per = keymap.keysyms_per_keycode;
+    let mut syms = Vec::with_capacity(usize::from(count) * per);
+    for keycode in first..=last {
+        let base = usize::from(keycode - keymap.min_keycode) * per;
+        let original = keymap
+            .keysyms
+            .get(base..base + per)
+            .ok_or_else(|| InputError::KeystrokeFailed("Keyboard map out of range".to_string()))?;
+        if let Some(&(keysym, _)) = overrides.iter().find(|&&(_, kc)| kc == keycode) {
+            syms.extend(std::iter::repeat_n(keysym, per));
+        } else {
+            syms.extend_from_slice(original);
+        }
+    }
+    let per_u8 = u8::try_from(per)
+        .map_err(|_| InputError::KeystrokeFailed("Unsupported keysyms_per_keycode".to_string()))?;
+    state
+        .conn
+        .change_keyboard_mapping(count, first, per_u8, &syms)
+        .map_err(|e| InputError::KeystrokeFailed(e.to_string()))?;
+    Ok(Some((first, count)))
+}
+
+/// Restore a keyboard mapping range changed by `apply_keyboard_overrides`.
+fn restore_keyboard_range(
+    state: &mut X11State,
+    keymap: &Keymap,
+    first: u8,
+    count: u8,
+) -> Result<(), InputError> {
+    let per = keymap.keysyms_per_keycode;
+    let start = usize::from(first - keymap.min_keycode) * per;
+    let len = usize::from(count) * per;
+    let original = keymap
+        .keysyms
+        .get(start..start + len)
+        .ok_or_else(|| InputError::KeystrokeFailed("Keyboard map out of range".to_string()))?;
+    let per_u8 = u8::try_from(per)
+        .map_err(|_| InputError::KeystrokeFailed("Unsupported keysyms_per_keycode".to_string()))?;
+    state
+        .conn
+        .change_keyboard_mapping(count, first, per_u8, original)
+        .map_err(|e| InputError::KeystrokeFailed(e.to_string()))?;
+    Ok(())
+}
+
 /// Inject `text` by simulating key presses. When `hold_ctrl` is true, the
 /// Control key is held around the injected text (used for Ctrl+V paste).
 fn inject_text(state: &mut X11State, text: &str, hold_ctrl: bool) -> Result<(), InputError> {
@@ -457,8 +682,6 @@ fn inject_text(state: &mut X11State, text: &str, hold_ctrl: bool) -> Result<(), 
 
     let keymap = Keymap::query(state)?;
     let spare_keycodes = keymap.unused_keycodes();
-    let per_keycode = u8::try_from(keymap.keysyms_per_keycode)
-        .map_err(|_| InputError::KeystrokeFailed("Unsupported keysyms_per_keycode".to_string()))?;
 
     let mut plan: Vec<PlannedChar> = Vec::with_capacity(text.chars().count());
     for c in text.chars() {
@@ -516,14 +739,10 @@ fn inject_text(state: &mut X11State, text: &str, hold_ctrl: bool) -> Result<(), 
                 }
             }
 
-            // Install the temporary mappings for this batch.
-            for &(keysym, keycode) in &remap_table {
-                let syms = vec![keysym; keymap.keysyms_per_keycode];
-                state
-                    .conn
-                    .change_keyboard_mapping(1, keycode, per_keycode, &syms)
-                    .map_err(|e| InputError::KeystrokeFailed(e.to_string()))?;
-            }
+            // Install the temporary mappings for this batch in a single
+            // ChangeKeyboardMapping request (avoids broadcasting a storm of
+            // MappingNotify events to all X clients).
+            let changed_range = apply_keyboard_overrides(state, &keymap, &remap_table)?;
 
             // Send key events for this batch in order.
             for item in &plan[batch_start..batch_end] {
@@ -579,17 +798,11 @@ fn inject_text(state: &mut X11State, text: &str, hold_ctrl: bool) -> Result<(), 
                 .sync()
                 .map_err(|e| InputError::KeystrokeFailed(e.to_string()))?;
 
-            if !remap_table.is_empty() {
+            if let Some((first, count)) = changed_range {
                 // Give clients time to process MappingNotify and translate the
                 // key events before reusing/restoring the spare keycodes.
                 std::thread::sleep(Duration::from_millis(REMAP_SETTLE_MS));
-                let empty = vec![0u32; keymap.keysyms_per_keycode];
-                for &(_, keycode) in &remap_table {
-                    state
-                        .conn
-                        .change_keyboard_mapping(1, keycode, per_keycode, &empty)
-                        .map_err(|e| InputError::KeystrokeFailed(e.to_string()))?;
-                }
+                restore_keyboard_range(state, &keymap, first, count)?;
                 state
                     .conn
                     .sync()
@@ -741,5 +954,31 @@ mod tests {
         keys[37 / 8] |= 1 << (37 % 8);
         assert!(is_key_down(&keys, 37));
         assert!(!is_key_down(&keys, 38));
+    }
+
+    #[test]
+    fn selects_paste_shortcut_by_window_class() {
+        assert_eq!(select_paste_shortcut(None), PasteShortcut::CtrlV);
+        assert_eq!(select_paste_shortcut(Some("code")), PasteShortcut::CtrlV);
+        assert_eq!(
+            select_paste_shortcut(Some("gnome-terminal-server gnome-terminal")),
+            PasteShortcut::CtrlShiftV
+        );
+        assert_eq!(
+            select_paste_shortcut(Some("org.gnome.terminal")),
+            PasteShortcut::CtrlShiftV
+        );
+        assert_eq!(
+            select_paste_shortcut(Some("alacritty alacritty")),
+            PasteShortcut::CtrlShiftV
+        );
+        assert_eq!(
+            select_paste_shortcut(Some("xterm xterm")),
+            PasteShortcut::ShiftInsert
+        );
+        assert_eq!(
+            select_paste_shortcut(Some("urxvt urxvt")),
+            PasteShortcut::ShiftInsert
+        );
     }
 }

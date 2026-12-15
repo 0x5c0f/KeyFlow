@@ -239,7 +239,7 @@ fn handle_trigger(
             input.type_text(&password)
         }
         InputMode::Paste => {
-            log::debug!("[{binding_name}] Pasting via clipboard + Ctrl+V...");
+            log::debug!("[{binding_name}] Pasting via clipboard shortcut...");
             // Save the previous clipboard content only when it may need to be
             // restored later; reading it unconditionally adds latency when
             // another clipboard manager owns the selection.
