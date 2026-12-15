@@ -29,7 +29,7 @@ A non-paste password input assistant — bypass paste-disabled password fields b
 | macOS | ❌ Planned | — |
 | Windows | ❌ Planned | — |
 
-> **Note:** The Linux X11 version uses a pure Rust `x11rb` backend, no additional system dependencies required.
+> **Note:** The Linux X11 version implements both global hotkeys and keyboard/mouse injection with pure Rust `x11rb` (XTEST), with no additional system dependencies. Input is resolved against the current keyboard layout (Shift / CapsLock / multiple layouts), so uppercase letters and symbols no longer modify the global keyboard map.
 
 ## Installation
 
@@ -119,6 +119,10 @@ keyflow bind add --name "API Key" --hotkey "F10" --provider static --content "en
 
 # Combination keys
 keyflow bind add --name "secure" --hotkey "Ctrl+Shift+F7" --provider clipboard
+
+# Optional: input mode / cache duration / clipboard clear delay
+keyflow bind add --name "editor-paste" --hotkey "F11" --provider clipboard --input-mode paste
+keyflow bind add --name "cached-password" --hotkey "F12" --provider bitwarden --item-id "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" --input-mode type --cache-secs 300 --clipboard-clear-after-secs 5
 ```
 
 ### Hotkey Format
@@ -256,7 +260,9 @@ clipboard_clear_after_secs = 0
 
 **Priority:** binding-level > global setting
 
-**Safety:** Before clearing, KeyFlow checks if the clipboard still contains the input text. If the user copied new content during the wait period, it won't be deleted.
+**Behavior:** When the delay expires, if the clipboard still contains the input text, KeyFlow restores the clipboard content that was there before input (or clears it if the previous content was not text). If the user copied new content during the wait period, it is left untouched.
+
+**Paste mode:** KeyFlow keeps ownership of the clipboard (X11 selection owner) during the paste, so Ctrl+V always receives the intended content and does not fail or paste stale content on the first attempt.
 
 ## CLI Commands
 
@@ -336,6 +342,7 @@ src/
 ├── main.rs         # CLI entry
 ├── error.rs        # Unified error types
 ├── crypto.rs       # Encryption/decryption (AES-256-GCM + Argon2id)
+├── clipboard_holder.rs # Clipboard holder (keeps X11 selection alive / restores it)
 ├── config/         # Configuration management (TOML parsing)
 │   ├── mod.rs      # Config, Settings
 │   └── binding.rs  # Binding, InputMode
@@ -345,10 +352,11 @@ src/
 │   ├── bitwarden.rs# Bitwarden CLI provider
 │   ├── static_provider.rs # Static text provider
 │   └── cached.rs   # Password cache wrapper
-├── input/          # Input simulation (keyboard / mouse, based on enigo)
-│   ├── mod.rs      # InputEngine trait
-│   ├── keyboard.rs # Keyboard input (type_text / paste_from_clipboard)
-│   └── mouse.rs    # Mouse operations
+├── input/          # Input simulation
+│   ├── mod.rs      # InputEngine trait + platform selection
+│   ├── x11.rs      # Linux X11 backend (x11rb XTEST, layout/Shift/CapsLock aware)
+│   ├── keyboard.rs # Keyboard input on non-Linux (based on enigo)
+│   └── mouse.rs    # Mouse operations on non-Linux
 ├── hotkey/         # Global hotkey management
 │   ├── mod.rs      # HotkeyManager trait
 │   ├── keys.rs     # Hotkey string parser

@@ -29,7 +29,7 @@
 | macOS | ❌ 待支持 | — |
 | Windows | ❌ 待支持 | — |
 
-> **注意：** Linux X11 版本使用纯 Rust 的 `x11rb` 后端，无需安装额外系统依赖。
+> **注意：** Linux X11 版本的全局热键与键盘/鼠标注入均使用纯 Rust 的 `x11rb`（XTEST）实现，无需安装额外系统依赖。输入时会按当前键盘布局解析按键（Shift / CapsLock / 多布局），大写字母和符号不会再触发全局键盘映射修改。
 
 ## 安装
 
@@ -119,6 +119,10 @@ keyflow bind add --name "API Key" --hotkey "F10" --provider static --content "en
 
 # 组合键 — 使用修饰键
 keyflow bind add --name "secure" --hotkey "Ctrl+Shift+F7" --provider clipboard
+
+# 指定输入模式 / 缓存时间 / 剪贴板清理时间（可选）
+keyflow bind add --name "编辑器粘贴" --hotkey "F11" --provider clipboard --input-mode paste
+keyflow bind add --name "缓存密码" --hotkey "F12" --provider bitwarden --item-id "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" --input-mode type --cache-secs 300 --clipboard-clear-after-secs 5
 ```
 
 ### 热键格式
@@ -256,7 +260,9 @@ clipboard_clear_after_secs = 0
 
 **优先级：** binding 级别 > 全局设置
 
-**安全机制：** 清理前会检查剪贴板内容是否仍为输入的文本。如果用户在等待期间复制了新内容，不会误删。
+**行为：** 延迟时间到达后，如果剪贴板内容仍为本次输入的文本，KeyFlow 会将其恢复为输入前的内容（原内容不是文本时清空）；如果用户在等待期间复制了新内容，不会误删。
+
+**粘贴模式：** 粘贴期间 KeyFlow 会保持对剪贴板的占用（X11 selection owner），确保 Ctrl+V 拿到的是本次输入内容，避免第一次粘贴失败或粘到旧剪贴板内容。
 
 ## CLI 命令
 
@@ -336,6 +342,7 @@ src/
 ├── main.rs         # CLI 入口
 ├── error.rs        # 统一错误类型
 ├── crypto.rs       # 加密/解密（AES-256-GCM + Argon2id）
+├── clipboard_holder.rs # 剪贴板持有者（X11 selection 保活与恢复）
 ├── config/         # 配置管理（TOML 解析）
 │   ├── mod.rs      # Config、Settings
 │   └── binding.rs  # Binding、InputMode
@@ -345,10 +352,11 @@ src/
 │   ├── bitwarden.rs# Bitwarden CLI 提供者
 │   ├── static_provider.rs # 静态文本提供者
 │   └── cached.rs   # 密码缓存包装器
-├── input/          # 输入模拟（键盘 / 鼠标，基于 enigo）
-│   ├── mod.rs      # InputEngine trait
-│   ├── keyboard.rs # 键盘输入（type_text / paste_from_clipboard）
-│   └── mouse.rs    # 鼠标操作
+├── input/          # 输入模拟
+│   ├── mod.rs      # InputEngine trait + 平台选择
+│   ├── x11.rs      # Linux X11 后端（x11rb XTEST，按键盘布局解析/Shift/CapsLock）
+│   ├── keyboard.rs # 非 Linux 键盘输入（基于 enigo）
+│   └── mouse.rs    # 非 Linux 鼠标操作
 ├── hotkey/         # 全局热键管理
 │   ├── mod.rs      # HotkeyManager trait
 │   ├── keys.rs     # 快捷键字符串解析

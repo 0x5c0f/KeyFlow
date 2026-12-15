@@ -4,8 +4,9 @@
 # ==================== 全局设置 ====================
 
 [settings]
-# 剪贴板清理延迟（秒）。输入完成后等待指定时间后清空剪贴板。
-# 0 = 不清理。binding 级别的 clipboard_clear_after_secs 会覆盖此值。
+# 剪贴板清理延迟（秒）。输入完成后等待指定时间，若剪贴板仍为本次输入的文本，
+# 则恢复为输入前的内容（原内容不是文本时清空）。
+# 0 = 不处理。binding 级别的 clipboard_clear_after_secs 会覆盖此值。
 clipboard_clear_after_secs = 5
 
 # Bitwarden 会话密钥（可选）。
@@ -98,8 +99,8 @@ encrypted = true
 #   paste  — Ctrl+V 剪贴板粘贴，保留格式
 #
 # 剪贴板清理（clipboard_clear_after_secs）：
-#   > 0 — 输入完成后 N 秒清空剪贴板（仅当内容未变化时）
-#   = 0 — 不清空剪贴板
+#   > 0 — 输入完成后 N 秒恢复输入前的剪贴板（仅当内容未变化时）
+#   = 0 — 不处理剪贴板
 #   优先级：binding 级别 > 全局 settings 级别
 #
 # CLI 路径（cli_path）：
