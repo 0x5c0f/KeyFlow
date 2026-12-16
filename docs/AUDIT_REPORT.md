@@ -137,7 +137,7 @@ gates: G1=pass G2=pass G3=pass G4=pass G5=warn
 
 - **Observed:** `ci-gate.sh` 输出 `G5 warn`：`cargo build --release --target x86_64-unknown-linux-musl` 与 `cargo build --release --features windows-agent` 未被该 gate pass 验证。
 - **Standard:** G5 要求 CI 中发现的构建/测试命令均被验证。
-- **Assessment:** Medium（本轮由报告矛盾纠正后重新记录）。补充证据：本审计本地手工执行 musl build（exit 0）、Windows gnu target clippy（exit 0）、Windows msvc xwin release build（exit 0）；未在真实 Windows runner 上触发 `ci.yml`（分支尚未推送）。
+- **Assessment:** Medium（本轮由报告矛盾纠正后重新记录）。补充证据：本审计本地手工执行 musl build（exit 0）、Windows gnu target clippy（exit 0）、Windows msvc xwin release build（exit 0）；后续分支已推送并完成真实 GitHub Actions 运行校验：run 49713678966 的 Linux/Windows jobs 均 success（2026-12-16）。
 
 #### LINUX-STATE-1: `StateGuard` Drop 先 unlink 后解锁，残留单实例竞争窗口（✅ 审计后已修复）
 
@@ -182,5 +182,5 @@ gates: G1=pass G2=pass G3=pass G4=pass G5=warn
 - `src/linux_state.rs` 已新增 3 个单元测试（single instance/cleanup、stale 文件、0700/0600 权限），并保留手写 Xephyr 单实例/status/stale/SIGTERM 验证记录。
 - `docs/HANDOVER.md` 已更新为当前 `File::try_lock` + inode 校验重试实现，并补充第四轮独立审计修复记录与双平台真机验证记录；`README.md` / `README.en.md` 的平台与状态说明与代码一致。
 - 历史设计文档 `docs/superpowers/**` 仍提及 enigo/keyboard.rs/mouse.rs，属于归档记录，不属于当前代码/README 不一致。
-- 当前分支 `chore/audit-linux-status` 改动尚未提交、未推送；CI workflow 未在 GitHub 触发。
+- 当前分支 `chore/audit-linux-status` 已提交并推送；CI workflow 真实 GitHub Actions 运行已通过（run 49713678966，Linux + Windows jobs success）。
 - 本次独立复审仅更新 `docs/AUDIT_REPORT.md` 与 `docs/AUDIT_LOG.md`，未修改任何源代码、测试、Cargo 或 CI 文件。

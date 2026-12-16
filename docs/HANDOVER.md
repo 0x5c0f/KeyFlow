@@ -1,7 +1,7 @@
 # KeyFlow 交接文档
 
 > 最近更新：2026-12-15（v0.2.0-rc.1 之后，本轮实现与本地验证完成）
-> 当前工作分支：`chore/audit-linux-status`（从 `main` 切出，**改动尚未提交、尚未推送**）
+> 当前工作分支：`chore/audit-linux-status`（从 `main` 切出，**已推送到 origin，未合并到 main**；最新状态以 git log / GitHub Actions 为准）
 
 ## 项目概览
 
@@ -44,6 +44,7 @@ Windows 测试注意：通过 Windows OpenSSH 登录的会话是 **Session 0**�
 
 - `main`：`48e0149`，标签 `v0.2.0-rc.1`，GitHub Release 已清理为仅 Linux tar.gz + Windows zip（删除旧 macOS 资产和旧 v0.2.0-rc.2/3/4/6 残留 Release；tag 保留）。
 - 之前分支 `feature/windows-support` 已删除。后续修改从 `main` 切新分支，测试完成后才提交/合并/打标签；默认不主动 push。
+- `chore/audit-linux-status` 已推送；GitHub Actions CI（`.github/workflows/ci.yml`）真实运行已通过：Linux（fmt/clippy/test 72/musl build）与 Windows（fmt/clippy/test/build with windows-agent）两个 job 全绿（run 49713678966，2026-12-16）。
 
 ## 本轮待办（chore/audit-linux-status）
 
@@ -105,5 +106,5 @@ cargo audit
 - 审计记录：`docs/AUDIT_REPORT.md`、`docs/AUDIT_LOG.md` 已更新第四轮结果与修复记录。
 
 待完成：
-- 等用户审阅后按指示提交/推送/打标签；CI workflow 推送验证待网络恢复（用户要求暂不推送）。
+- 等用户审阅后按指示合并到 main / 打标签（当前分支已推送、CI 已通过）。
 - 如需更新阶段，先确认 `docs/HANDOVER.md`、`docs/AUDIT_*` 是否随本次提交。
