@@ -11,6 +11,35 @@ pub mod unlock;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
+/// Initialize logging, parse the CLI and dispatch the selected command.
+pub fn run() -> anyhow::Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+
+    let cli = Cli::parse();
+    if let Some(path) = cli.config {
+        let absolute = std::path::absolute(&path).unwrap_or(path);
+        crate::config::set_path_override(absolute);
+    }
+
+    match cli.command {
+        Commands::Run => run::execute()?,
+        Commands::Stop => stop::execute()?,
+        Commands::Status => status::execute()?,
+        Commands::Bind(cmd) => bind::execute(cmd)?,
+        Commands::Config(cmd) => config_cmd::execute(cmd)?,
+        Commands::Unlock => unlock::execute()?,
+        Commands::Encrypt { plaintext } => encrypt::execute(plaintext)?,
+        #[cfg(target_os = "windows")]
+        Commands::Autostart(cmd) => match cmd {
+            AutostartCommands::Install => crate::autostart::install()?,
+            AutostartCommands::Uninstall => crate::autostart::uninstall()?,
+            AutostartCommands::Status => crate::autostart::status()?,
+        },
+    }
+
+    Ok(())
+}
+
 #[derive(Parser)]
 #[command(
     name = "keyflow",

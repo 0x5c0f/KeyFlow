@@ -12,6 +12,8 @@ pub mod daemon;
 pub mod error;
 pub mod hotkey;
 pub mod input;
+#[cfg(target_os = "linux")]
+pub mod linux_state;
 pub mod provider;
 #[cfg(target_os = "windows")]
 pub mod windows_ipc;

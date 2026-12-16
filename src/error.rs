@@ -27,6 +27,9 @@ pub enum KeyflowError {
     #[error("Input error: {0}")]
     Input(#[from] InputError),
 
+    #[error("Unsupported platform: {0}")]
+    UnsupportedPlatform(String),
+
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 }

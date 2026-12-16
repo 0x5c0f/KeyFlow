@@ -42,9 +42,11 @@ pub fn create_hotkey_manager() -> Result<Box<dyn HotkeyManager>, KeyflowError> {
         Ok(Box::new(windows::WindowsHotkeyManager::new()?))
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
-        // TODO: macOS implementation
-        unimplemented!("macOS hotkey manager not yet implemented")
+        Err(KeyflowError::UnsupportedPlatform(format!(
+            "KeyFlow hotkeys are only supported on Linux X11 and Windows (current OS: {})",
+            std::env::consts::OS
+        )))
     }
 }

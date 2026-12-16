@@ -46,9 +46,8 @@ impl PasswordProvider for StaticProvider {
             ));
         }
 
-        crypto::decrypt(&self.content, key).map_err(|e| {
-            ProviderError::InvalidConfig(format!("Failed to decrypt content: {e}"))
-        })
+        crypto::decrypt(&self.content, key)
+            .map_err(|e| ProviderError::InvalidConfig(format!("Failed to decrypt content: {e}")))
     }
 
     fn name(&self) -> &str {
@@ -86,8 +85,7 @@ mod tests {
     #[test]
     fn test_encrypted_wrong_key() {
         let encrypted = crypto::encrypt("secret", "correct-key").unwrap();
-        let provider =
-            StaticProvider::new(encrypted, true, Some("wrong-key".to_string()));
+        let provider = StaticProvider::new(encrypted, true, Some("wrong-key".to_string()));
         assert!(matches!(
             provider.get_password(),
             Err(ProviderError::InvalidConfig(_))

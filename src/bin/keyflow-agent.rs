@@ -57,7 +57,6 @@ fn show_managed_only_message() {
 fn init_logging() {
     let mut builder =
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
-    builder.filter_module("enigo", log::LevelFilter::Warn);
     if let Some(dir) = dirs::data_local_dir().map(|d| d.join("keyflow")) {
         if std::fs::create_dir_all(&dir).is_ok() {
             let path: PathBuf = dir.join("keyflow.log");

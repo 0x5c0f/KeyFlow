@@ -1,10 +1,5 @@
 //! Input simulation — keyboard and mouse control.
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
-pub mod keyboard;
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
-pub mod mouse;
-
 #[cfg(target_os = "windows")]
 pub mod win;
 #[cfg(target_os = "linux")]
@@ -68,42 +63,43 @@ pub fn create_engine(options: InputOptions) -> Box<dyn InputEngine> {
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         let _ = options;
-        Box::new(EnigoEngine::new())
+        Box::new(UnsupportedInputEngine)
     }
 }
 
-/// InputEngine implementation using the `enigo` crate (non-Linux/Windows only).
+/// Placeholder for platforms without an implemented input backend.
+///
+/// The interface is kept so a future platform backend can be added without
+/// changing the daemon or CLI layers. Linux X11 and Windows are the supported
+/// platforms today.
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-struct EnigoEngine;
+struct UnsupportedInputEngine;
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-impl EnigoEngine {
-    fn new() -> Self {
-        Self
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
-impl InputEngine for EnigoEngine {
-    fn wait_for_key_release(&self, timeout_ms: u64) -> bool {
-        // Preserve the historical fixed delay on non-Linux platforms.
-        std::thread::sleep(std::time::Duration::from_millis(timeout_ms.min(300)));
-        true
-    }
-
+impl InputEngine for UnsupportedInputEngine {
     fn get_mouse_position(&self) -> Result<(i32, i32), InputError> {
-        mouse::get_mouse_position()
+        Err(InputError::MousePositionFailed(
+            unsupported_platform_message(),
+        ))
     }
 
-    fn click_at(&self, x: i32, y: i32) -> Result<(), InputError> {
-        mouse::click_at(x, y)
+    fn click_at(&self, _x: i32, _y: i32) -> Result<(), InputError> {
+        Err(InputError::ClickFailed(unsupported_platform_message()))
     }
 
-    fn type_text(&self, text: &str) -> Result<(), InputError> {
-        keyboard::type_text(text)
+    fn type_text(&self, _text: &str) -> Result<(), InputError> {
+        Err(InputError::KeystrokeFailed(unsupported_platform_message()))
     }
 
     fn paste_from_clipboard(&self) -> Result<(), InputError> {
-        keyboard::paste_from_clipboard()
+        Err(InputError::KeystrokeFailed(unsupported_platform_message()))
     }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn unsupported_platform_message() -> String {
+    format!(
+        "KeyFlow input simulation is only supported on Linux X11 and Windows (current OS: {})",
+        std::env::consts::OS
+    )
 }

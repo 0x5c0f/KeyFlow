@@ -8,6 +8,8 @@ ExecStart=%h/.local/bin/keyflow run
 Restart=on-failure
 RestartSec=3
 PassEnvironment=DISPLAY XAUTHORITY
+RuntimeDirectory=keyflow
+RuntimeDirectoryMode=0700
 
 [Install]
 WantedBy=graphical-session.target

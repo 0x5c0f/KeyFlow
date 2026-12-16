@@ -1,5 +1,5 @@
-use crate::config::Config;
 use crate::cli::ConfigCommands;
+use crate::config::Config;
 use anyhow::Result;
 
 pub fn execute(command: ConfigCommands) -> Result<()> {

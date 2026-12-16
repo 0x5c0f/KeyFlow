@@ -22,6 +22,10 @@ const PASTE_SETTLE_MS: u64 = 50;
 
 /// Run the daemon with the given config.
 pub fn run(config: Config) -> Result<(), KeyflowError> {
+    #[cfg(target_os = "linux")]
+    let _state_guard = crate::linux_state::acquire(&Config::default_path())
+        .map_err(|e| KeyflowError::Io(std::io::Error::other(e)))?;
+
     #[cfg(target_os = "windows")]
     let _pid_guard = {
         crate::windows_ipc::ensure_single_instance()
