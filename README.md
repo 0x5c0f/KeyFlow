@@ -25,8 +25,8 @@
 | 平台 | 状态 | 依赖 |
 |------|------|------|
 | Linux (X11) | ✅ 支持 | 无（纯 Rust X11 后端） |
-| Linux (Wayland) | ❌ 待支持 | — |
-| macOS | ❌ 待支持 | — |
+| Linux (Wayland) | ❌ 暂不支持 | — |
+| macOS | ❌ 不支持（预留平台接口） | — |
 | Windows | ✅ 支持（10/11） | 无（Win32 SendInput；用户会话后台进程） |
 
 > **注意：** Linux X11 版本的全局热键与键盘/鼠标注入均使用纯 Rust 的 `x11rb`（XTEST）实现，无需安装额外系统依赖。输入时会按当前键盘布局解析按键（Shift / CapsLock / 多布局），大写字母和符号不会再触发全局键盘映射修改。
@@ -74,7 +74,12 @@ systemctl --user status keyflow
 
 # 查看日志
 journalctl --user -u keyflow -f
+
+# 查看 KeyFlow 状态（含 Daemon 运行状态/PID/实际配置路径）
+keyflow status
 ```
+
+Linux 下 `keyflow run` 使用单实例状态文件 `$XDG_RUNTIME_DIR/keyflow/keyflow.pid`（fallback `~/.local/state/keyflow`），systemd unit 通过 `RuntimeDirectory=keyflow` 自动创建/清理该目录；`keyflow status` 会显示 `Daemon: running (pid X)` 或 `not running`，并在 daemon 运行时显示它实际加载的配置文件路径。自定义配置可执行 `systemctl --user edit keyflow` 覆盖 `ExecStart=... run --config /path/to/keyflow.toml`。
 
 ### Windows
 
@@ -317,7 +322,7 @@ keyflow --config /path/to/keyflow.toml bind list
 keyflow
 ├── run              # 前台启动 daemon（监听热键）
 ├── stop             # 停止 daemon（Windows: 停止后台 Agent）
-├── status           # 查看 daemon/Agent 和 Bitwarden 状态
+├── status           # 查看 daemon (Linux)/Agent (Windows) 和 Bitwarden 状态
 ├── bind
 │   ├── add          # 添加热键绑定
 │   ├── remove       # 删除热键绑定
@@ -395,7 +400,8 @@ src/
 ├── crypto.rs       # 加密/解密（AES-256-GCM + Argon2id）
 ├── clipboard_holder.rs # 剪贴板持有者（X11 selection 保活/恢复；Windows 剪贴板历史排除）
 ├── autostart.rs    # per-user 自启动（Windows HKCU Run）
-├── windows_ipc.rs  # Windows 单实例与停止事件（仅 Windows 编译）
+├── linux_state.rs  # Linux 单实例/PID 与配置状态（XDG_RUNTIME_DIR）
+├── windows_ipc.rs  # Windows 单实例与停止请求（仅 Windows 编译）
 ├── config/         # 配置管理（TOML 解析）
 │   ├── mod.rs      # Config、Settings
 │   └── binding.rs  # Binding、InputMode
@@ -409,8 +415,6 @@ src/
 │   ├── mod.rs      # InputEngine trait + 平台选择
 │   ├── x11.rs      # Linux X11 后端（x11rb XTEST，按键盘布局解析/Shift/CapsLock）
 │   ├── win.rs      # Windows 后端（SendInput Unicode/扫描码/Ctrl+V，DPI 感知）
-│   ├── keyboard.rs # 非 Linux/Windows 键盘输入（基于 enigo）
-│   └── mouse.rs    # 非 Linux/Windows 鼠标操作
 ├── hotkey/         # 全局热键管理
 │   ├── mod.rs      # HotkeyManager trait
 │   ├── keys.rs     # 平台无关快捷键解析（Key/修饰键 flags）

@@ -25,8 +25,8 @@ A non-paste password input assistant — bypass paste-disabled password fields b
 | Platform | Status | Dependency |
 |----------|--------|------------|
 | Linux (X11) | ✅ Supported | None (pure Rust X11 backend) |
-| Linux (Wayland) | ❌ Planned | — |
-| macOS | ❌ Planned | — |
+| Linux (Wayland) | ❌ Not supported | — |
+| macOS | ❌ Not supported (platform interface reserved) | — |
 | Windows | ✅ Supported (10/11) | None (Win32 SendInput; per-user background agent) |
 
 > **Note:** The Linux X11 version implements both global hotkeys and keyboard/mouse injection with pure Rust `x11rb` (XTEST), with no additional system dependencies. Input is resolved against the current keyboard layout (Shift / CapsLock / multiple layouts), so uppercase letters and symbols no longer modify the global keyboard map.
@@ -74,7 +74,12 @@ systemctl --user status keyflow
 
 # View logs
 journalctl --user -u keyflow -f
+
+# Check KeyFlow status (daemon state/PID/active config path)
+keyflow status
 ```
+
+On Linux, `keyflow run` uses a single-instance state file at `$XDG_RUNTIME_DIR/keyflow/keyflow.pid` (fallback `~/.local/state/keyflow`); the systemd unit creates/cleans the directory via `RuntimeDirectory=keyflow`. `keyflow status` shows `Daemon: running (pid X)` or `not running` and the config path actually loaded by the daemon. For a custom config, override the unit with `systemctl --user edit keyflow` and set `ExecStart=... run --config /path/to/keyflow.toml`.
 
 ### Windows
 
@@ -317,7 +322,7 @@ keyflow --config /path/to/keyflow.toml bind list
 keyflow
 ├── run              # Start daemon in foreground (listen for hotkeys)
 ├── stop             # Stop daemon (Windows: stop background agent)
-├── status           # Show daemon/agent and Bitwarden status
+├── status           # Show daemon (Linux)/agent (Windows) and Bitwarden status
 ├── bind
 │   ├── add          # Add hotkey binding
 │   ├── remove       # Remove binding
@@ -392,7 +397,8 @@ src/
 ├── crypto.rs       # Encryption/decryption (AES-256-GCM + Argon2id)
 ├── clipboard_holder.rs # Clipboard holder (X11 selection lifetime; Windows clipboard history exclusion)
 ├── autostart.rs    # Per-user autostart (Windows HKCU Run)
-├── windows_ipc.rs  # Windows single instance and stop event (Windows only)
+├── linux_state.rs  # Linux single-instance/PID and config state (XDG_RUNTIME_DIR)
+├── windows_ipc.rs  # Windows single instance and stop request (Windows only)
 ├── config/         # Configuration management (TOML parsing)
 │   ├── mod.rs      # Config, Settings
 │   └── binding.rs  # Binding, InputMode
@@ -406,8 +412,6 @@ src/
 │   ├── mod.rs      # InputEngine trait + platform selection
 │   ├── x11.rs      # Linux X11 backend (x11rb XTEST, layout/Shift/CapsLock aware)
 │   ├── win.rs      # Windows backend (SendInput Unicode/scancode/Ctrl+V, DPI aware)
-│   ├── keyboard.rs # Keyboard input on non-Linux/Windows (based on enigo)
-│   └── mouse.rs    # Mouse operations on non-Linux/Windows
 ├── hotkey/         # Global hotkey management
 │   ├── mod.rs      # HotkeyManager trait
 │   ├── keys.rs     # Platform-agnostic hotkey parser (Key/modifier flags)
